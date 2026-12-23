@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::resident_worker::{ResidentWorkerConfig, ResidentWorkerError};
@@ -277,16 +278,19 @@ fn error_resident(request_id: &str, failure: &crate::supervisor::Failure) {
 /// service cancellation, mirroring the CLI supervisor's `reply.closed()`
 /// select branch and `state.shutdown.cancelled()` branch.
 ///
-/// Cancellation is owned at this backend level: the pool dispatch future is
-/// raced against the cancellation signals and, when the race is lost, simply
-/// DROPPED. Design section 5 allows the cooperative cancel frame only when
-/// provably applicable, else terminate+replace; a worker executing a request
-/// does not read frames, so terminate+replace is the effective approved
-/// behavior, and the pool's RAII `SlotLease` performs it synchronously during
-/// the future drop (reap the taken worker's process tree, retire the leased
-/// slot, release the lease) - no extra grace is awaited here, and the next
-/// request replenishes the slot lazily. Topology (backend -> manager facade ->
-/// pool) is owner-blessed (11-03 owner-decisions F1, 11-04 owner-decisions D1).
+/// Cancellation is owned at this backend level through a per-request
+/// `CancellationToken` (design.md section 4.4): the dispatch future is NEVER
+/// dropped before completion. When `reply.closed()` or
+/// `state.shutdown.cancelled()` fires, the token is cancelled and the backend
+/// CONTINUES awaiting the dispatch so the pool's containment sequence
+/// (cooperative cancel frame, bounded grace, `terminate_preserving` reaping
+/// the process group/JobObject, `RequestTemp::settle()`, slot retirement and
+/// lease release) always finishes before the permit is dropped and `reside`
+/// returns. A request cancelled while queued surfaces as
+/// `WORKER_CANCELLED` and maps to the CLI-shaped cancelled result
+/// (`exit_code: -1`); a `TEMP_CLEANUP_FAILURE` or
+/// `WORKER_TERMINATION_FAILURE` closes admission via `state.begin_shutdown()`
+/// (process-lifecycle.md section 4).
 async fn dispatch_with_cancellation(
     pool: &ResidentWorkerPool,
     request_id: &str,
@@ -295,29 +299,52 @@ async fn dispatch_with_cancellation(
     state: &std::sync::Arc<AppState>,
     reply: &mut oneshot::Sender<Reply>,
 ) -> Reply {
-    // Pinning keeps the dispatch future alive after the select below; when a
-    // cancellation arm wins, the select drops it, and the pool's RAII lease
-    // drop retires the slot, reaps the worker process, and releases the lease
-    // synchronously (see the doc above and `SlotLease::drop`).
-    let dispatch = pool.dispatch(request_id, args, deadline);
+    let cancel = CancellationToken::new();
+    let dispatch = pool.dispatch_with_cancellation(request_id, args, deadline, cancel.clone());
     tokio::pin!(dispatch);
 
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = reply.closed() => {}
-        _ = state.shutdown.cancelled() => {}
-        result = &mut dispatch => {
-            return result.map_err(|error| failure_from_worker_error(&error))
+        result = &mut dispatch => result,
+        _ = reply.closed() => {
+            cancel.cancel();
+            dispatch.await
+        }
+        _ = state.shutdown.cancelled() => {
+            cancel.cancel();
+            dispatch.await
+        }
+    };
+    match result {
+        Ok(response) => Ok(response),
+        // Cancelled while queued (never leased or executed): the cancelled
+        // contract matches the CLI supervisor shape.
+        Err(error) if error.code() == "WORKER_CANCELLED" => {
+            info!(
+                request_id = %request_id,
+                backend = "resident",
+                result = "cancelled_before_dispatch",
+                "resident request cancelled while waiting for a worker slot"
+            );
+            Ok(crate::models::RunResponse {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        Err(error) => {
+            let failure = failure_from_worker_error(&error);
+            if matches!(
+                failure.code.as_str(),
+                "TEMP_CLEANUP_FAILURE" | "WORKER_TERMINATION_FAILURE"
+            ) {
+                // Containment or temp cleanup failed: close admission exactly
+                // like the CLI supervisor's cleanup-failure contract.
+                state.begin_shutdown();
+            }
+            Err(failure)
         }
     }
-    // The inner pool.dispatch future was just dropped (slot retired, lease
-    // released). Reply with the CLI-shaped cancelled result: a no-op on the
-    // already-closed reply, kept for symmetry with the CLI supervisor path.
-    Ok(crate::models::RunResponse {
-        exit_code: -1,
-        stdout: String::new(),
-        stderr: String::new(),
-    })
 }
 
 /// Maps a resident worker error to the supervisor's public `Failure` shape.

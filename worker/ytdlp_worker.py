@@ -10,6 +10,7 @@ import os
 import platform
 import struct
 import sys
+import tempfile
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
@@ -128,6 +129,67 @@ class ExecutionResult:
     stderr: str
 
 
+# Bound on the captured stdout/stderr per request (design.md section 4.5):
+# once the budget is reached, further writes are accepted but their content
+# is discarded beyond the retained UTF-8-safe prefix, mirroring the CLI
+# supervisor's `Drain` prefix-retention contract. The Rust-side
+# MAX_RESULT_STREAM_BYTES check remains in place as defense-in-depth.
+MAX_CAPTURE_BYTES = 10 * 1024 * 1024
+
+
+class _BoundedTextStream:
+    """Text sink that never raises and never exceeds its byte budget.
+
+    Accepts every `write` (yt-dlp must never observe a broken pipe), retains
+    the first `limit_bytes` UTF-8 bytes cut on a character boundary, and
+    discards the excess once saturated.
+    """
+
+    encoding = "utf-8"
+
+    def __init__(self, limit_bytes: int = MAX_CAPTURE_BYTES) -> None:
+        self._limit = limit_bytes
+        self._chunks: list[str] = []
+        self._retained = 0
+        self._saturated = False
+
+    def write(self, s: str) -> int:
+        if not isinstance(s, str):
+            s = str(s)
+        if not self._saturated:
+            encoded = s.encode("utf-8")
+            remaining = self._limit - self._retained
+            if len(encoded) <= remaining:
+                self._chunks.append(s)
+                self._retained += len(encoded)
+            else:
+                # Retain only the prefix that fits the budget and trim a
+                # partial multibyte sequence off the cut so the retained
+                # text stays valid UTF-8 (UTF-8-safe prefix).
+                keep = encoded[:remaining]
+                while keep:
+                    try:
+                        boundary = keep.decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        keep = keep[:-1]
+                else:
+                    boundary = ""
+                self._chunks.append(boundary)
+                self._retained += len(keep)
+                self._saturated = True
+        return len(s)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def getvalue(self) -> str:
+        return "".join(self._chunks)
+
+
 class YtDlpRuntime:
     """Small adapter around yt-dlp to keep worker tests dependency-free."""
 
@@ -142,8 +204,8 @@ class YtDlpRuntime:
         return str(getattr(version_module, "__version__", "unknown"))
 
     def execute(self, args: Sequence[str]) -> ExecutionResult:
-        stdout = io.StringIO()
-        stderr = io.StringIO()
+        stdout = _BoundedTextStream()
+        stderr = _BoundedTextStream()
         exit_code = 0
 
         # yt-dlp may write through Python stdout/stderr. Keep those streams away
@@ -272,9 +334,11 @@ class Worker:
         # and environment. Removal is owned by the controller, not the worker.
         previous_cwd = None
         previous_env = {}
+        previous_tempdir = None
         if request_temp is not None:
             previous_cwd = os.getcwd()
             previous_env = {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")}
+            previous_tempdir = tempfile.tempdir
             try:
                 os.chdir(request_temp)
             except OSError:
@@ -290,16 +354,28 @@ class Worker:
                 return
             for key in ("TMPDIR", "TMP", "TEMP"):
                 os.environ[key] = request_temp
+            # Point the tempfile module's resolved directory at the owned
+            # request directory as well: downloads and yt-dlp helpers that
+            # call tempfile.gettempdir() must land inside the controller's
+            # owned directory, never the worker's process-wide temp.
+            tempfile.tempdir = request_temp
+
+        restored = False
 
         def _restore() -> None:
-            if previous_cwd is None:
+            # Idempotent guard: the except and finally paths below can both
+            # reach this, but the restoration must execute exactly once.
+            nonlocal restored
+            if previous_cwd is None or restored:
                 return
+            restored = True
             for key, value in previous_env.items():
                 if value is None:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
             os.chdir(previous_cwd)
+            tempfile.tempdir = previous_tempdir
 
         try:
             result = runtime.execute(tuple(args))
@@ -337,10 +413,29 @@ def main() -> int:
         sys.stderr.write("worker identity is not configured\n")
         return 3
 
+    # Isolate the protocol and diagnostic channels from OS fd 1/2 (design.md
+    # section 4.5): the protocol frames travel over a duplicate of the
+    # original fd 1 and diagnostics over a duplicate of the original fd 2,
+    # while fd 1/2 themselves are redirected to os.devnull. Python-level
+    # sys.stdout/sys.stderr stay captured per-request by redirect_stdout/
+    # redirect_stderr inside YtDlpRuntime.execute, and any C-level or child
+    # process writes to the inherited fd 1/2 can never corrupt the binary
+    # framing or spuriously surface as diagnostics.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proto_out_fd = os.dup(1)
+    diag_fd = os.dup(2)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_fd, 1)
+    os.dup2(devnull_fd, 2)
+    os.close(devnull_fd)
+    proto_out = os.fdopen(proto_out_fd, "wb")
+    diag_out = os.fdopen(diag_fd, "w", encoding="utf-8", errors="replace")
+
     return Worker(
         sys.stdin.buffer,
-        sys.stdout.buffer,
-        sys.stderr,
+        proto_out,
+        diag_out,
         generation_id=generation_id,
         worker_id=worker_id,
     ).run()

@@ -20,11 +20,12 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use ytdlp_http_wrapper::{
     backend::Backend,
     resident_worker::{ResidentWorkerConfig, ResidentWorkerError},
     resident_worker_manager::ResidentWorkerManager,
-    resident_worker_pool::{SlotHealth, SlotState, WORKER_POOL_SATURATED},
+    resident_worker_pool::{ResidentWorkerPool, SlotHealth, SlotState, WORKER_POOL_SATURATED},
 };
 
 fn find_python() -> Option<PathBuf> {
@@ -120,6 +121,55 @@ fn run_boot_check(mut command: Command) -> Output {
             panic!("boot probe did not exit within 30s; boot validation must fail before admission")
         })
         .unwrap()
+}
+
+/// Polls until the process with `pid` no longer exists (bounded), so tests
+/// can assert a worker's OS process actually exited instead of only reading
+/// slot health (design.md section 8, AC4/AC5).
+async fn wait_for_process_exit(pid: u32) {
+    for _ in 0..300 {
+        if !process_exists(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("process {pid} was still alive 30s after it should have been terminated");
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .expect("tasklist must be available on Windows");
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(not(windows))]
+fn process_exists(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Waits for a worker's pid report and parses it (bounded).
+async fn wait_for_pid_file(path: &Path) -> u32 {
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "worker did not report its pid within 10s: {}",
+        path.display()
+    );
 }
 
 #[tokio::test]
@@ -730,4 +780,328 @@ async fn default_pool_size_one_preserves_single_worker_identity() {
     assert_eq!(health.retires, 0);
     assert_eq!(health.replacements, 0);
     manager.shutdown().await.unwrap();
+}
+
+/// AC3 (design.md section 8): cancelling the ACTIVE slot-0 dispatch through
+/// the caller's token must wake a request queued in `acquire_lease` promptly
+/// (well before the waiter's own deadline) instead of stranding it.
+#[tokio::test]
+async fn cancelling_active_dispatch_wakes_queued_waiter_promptly() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping pool cancellation test because Python is unavailable");
+        return;
+    };
+    let manager = pool_with(python, 1).await;
+    let cancel = CancellationToken::new();
+
+    let manager_active = manager.clone();
+    let active_cancel = cancel.clone();
+    let active = tokio::spawn(async move {
+        manager_active
+            .pool()
+            .dispatch_with_cancellation(
+                "active",
+                vec!["sleep:30".to_owned()],
+                tokio::time::Instant::now() + Duration::from_secs(40),
+                active_cancel,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while manager.pool().health().slots[0].state != SlotState::Busy {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the active dispatch must lease the slot");
+
+    // The waiter queues behind the single busy slot with its own 10s budget.
+    let manager_waiter = manager.clone();
+    let waiter_started = std::time::Instant::now();
+    let waiter = tokio::spawn(async move {
+        manager_waiter
+            .pool()
+            .dispatch_with_cancellation(
+                "waiter",
+                vec!["waiter".to_owned()],
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    cancel.cancel();
+    let active_result = tokio::time::timeout(Duration::from_secs(20), active)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_result.exit_code, -1);
+
+    let waiter_result = tokio::time::timeout(Duration::from_secs(15), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(served_by(&waiter_result.stdout, "waiter"), "worker-1");
+    assert!(
+        waiter_started.elapsed() < Duration::from_secs(10),
+        "the waiter must wake before its deadline, not hang: {:?}",
+        waiter_started.elapsed()
+    );
+    manager.shutdown().await.unwrap();
+}
+
+/// AC3: cancelling the ACTIVE dispatch must also wake a `shutdown()` drain
+/// waiting on the slot's busy flag, so shutdown returns promptly after the
+/// worker tree is reaped (design.md section 4.3).
+#[tokio::test]
+async fn cancelling_active_dispatch_wakes_shutdown_drain_promptly() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping pool shutdown-race test because Python is unavailable");
+        return;
+    };
+    let manager = pool_with(python, 1).await;
+    let cancel = CancellationToken::new();
+
+    let manager_active = manager.clone();
+    let active_cancel = cancel.clone();
+    let active = tokio::spawn(async move {
+        manager_active
+            .pool()
+            .dispatch_with_cancellation(
+                "active",
+                vec!["sleep:30".to_owned()],
+                tokio::time::Instant::now() + Duration::from_secs(40),
+                active_cancel,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while manager.pool().health().slots[0].state != SlotState::Busy {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the active dispatch must lease the slot");
+
+    let manager_shutdown = manager.clone();
+    let shutdown = tokio::spawn(async move { manager_shutdown.pool().shutdown().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+
+    let shutdown_result = tokio::time::timeout(Duration::from_secs(20), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown_result.unwrap();
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(10),
+        "shutdown must wake on the cancelled lease release: {:?}",
+        cancelled_at.elapsed()
+    );
+    let active_result = tokio::time::timeout(Duration::from_secs(20), active)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_result.exit_code, -1);
+    assert!(manager.pool().is_shutting_down());
+    manager.shutdown().await.unwrap();
+}
+
+/// AC3 (design.md section 8): dropping the ACTIVE dispatch future — the
+/// second cancellation trigger besides `CancellationToken` — must wake a
+/// queued waiter promptly through the lease's RAII release, retire the
+/// dropped worker's slot, and reap the worker process (`SlotLease::drop`
+/// containment contract, design.md section 4.4).
+#[tokio::test]
+async fn aborting_active_dispatch_wakes_queued_waiter_promptly() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping pool future-drop test because Python is unavailable");
+        return;
+    };
+    let manager = pool_with(python, 1).await;
+    let pid_dir = tempfile::tempdir().unwrap();
+    let pid_path = pid_dir.path().join("worker.pid");
+
+    let manager_active = manager.clone();
+    let active_pid_path = pid_path.clone();
+    let active = tokio::spawn(async move {
+        manager_active
+            .pool()
+            .dispatch_with_cancellation(
+                "active",
+                vec![
+                    "sleep:30".to_owned(),
+                    format!("report-pid:{}", active_pid_path.display()),
+                ],
+                tokio::time::Instant::now() + Duration::from_secs(40),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while manager.pool().health().slots[0].state != SlotState::Busy {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the active dispatch must lease the slot");
+    // The worker reports its pid once the run frame is being executed, so the
+    // abort below deterministically lands on the leased-and-running path
+    // (`worker_taken == true`) instead of the lazy-start race.
+    let pid = wait_for_pid_file(&pid_path).await;
+
+    let manager_waiter = manager.clone();
+    let waiter_started = std::time::Instant::now();
+    let waiter = tokio::spawn(async move {
+        manager_waiter
+            .pool()
+            .dispatch_with_cancellation(
+                "waiter",
+                vec!["waiter".to_owned()],
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The future-drop trigger: aborting the task drops the dispatch future at
+    // its await point, firing `SlotLease::drop` (retirement + release) with
+    // no cancellation token involved.
+    active.abort();
+
+    let waiter_result = tokio::time::timeout(Duration::from_secs(15), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(served_by(&waiter_result.stdout, "waiter"), "worker-1");
+    assert!(
+        waiter_started.elapsed() < Duration::from_secs(10),
+        "the waiter must wake before its deadline, not hang: {:?}",
+        waiter_started.elapsed()
+    );
+    // The lease drop retired the slot before releasing it for the waiter.
+    assert_eq!(manager.pool().health().retires, 1);
+    // The dropped worker's process was reaped by the containment drop.
+    wait_for_process_exit(pid).await;
+    manager.shutdown().await.unwrap();
+}
+
+/// AC4 (design.md section 8): deterministic interleaving of concurrent
+/// `dispatch` + `shutdown` + cancellation across repeated iterations. No
+/// iteration may hang, and no live worker may survive `shutdown()` Ok.
+#[tokio::test]
+async fn concurrent_dispatch_shutdown_and_cancel_leave_no_live_worker() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping pool interleaving test because Python is unavailable");
+        return;
+    };
+    for _iteration in 0..8 {
+        let manager = Arc::new(ResidentWorkerManager::for_pool_size(
+            base_config(python.clone()),
+            2,
+        ));
+        manager.ensure_started().await.unwrap();
+        let cancel = CancellationToken::new();
+
+        let mut tasks = Vec::new();
+        for index in 0..4 {
+            let manager_c = manager.clone();
+            let cancel_c = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                manager_c
+                    .pool()
+                    .dispatch_with_cancellation(
+                        &format!("stress-{index}"),
+                        vec!["sleep:5".to_owned()],
+                        tokio::time::Instant::now() + Duration::from_secs(15),
+                        cancel_c,
+                    )
+                    .await
+            }));
+        }
+        // Two slots lease the sleeps; the other two queue.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let manager_shutdown = manager.clone();
+        let shutdown = tokio::spawn(async move { manager_shutdown.pool().shutdown().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+
+        for task in tasks {
+            let result = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            match result {
+                Ok(response) => {
+                    assert_eq!(
+                        response.exit_code, -1,
+                        "cancelled in-flight work must report interruption"
+                    );
+                }
+                Err(error) => assert!(
+                    matches!(
+                        error.code(),
+                        "WORKER_MANAGER_SHUTTING_DOWN" | "WORKER_CANCELLED"
+                    ),
+                    "unexpected stress error: {error}"
+                ),
+            }
+        }
+        let shutdown_result = tokio::time::timeout(Duration::from_secs(30), shutdown)
+            .await
+            .unwrap()
+            .unwrap();
+        shutdown_result.unwrap();
+
+        let health = manager.pool().health();
+        for slot in &health.slots {
+            assert!(
+                matches!(slot.state, SlotState::Retired | SlotState::Absent),
+                "no live worker may survive shutdown: {slot:?}"
+            );
+        }
+    }
+}
+
+/// AC4: partial boot failure at slot 2 must shut down the already-started
+/// slot 1's worker and leave zero live workers behind (design.md section 4.3).
+#[tokio::test]
+async fn partial_start_failure_shuts_down_already_started_slots() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping partial boot test because Python is unavailable");
+        return;
+    };
+    let mut config = base_config(python);
+    config.worker_path = fixture_path().join("resident_worker_partial_boot.py");
+    // The fixture reports slot 1's pid to a generation-keyed file so the test
+    // can assert the cleanup actually terminated the started worker's process
+    // (design.md section 8, AC4) instead of only observing slot health.
+    config.generation_id = format!("partial-boot-{}", std::process::id());
+    let pool = ResidentWorkerPool::for_config(&config, 2);
+    let pid_path =
+        std::env::temp_dir().join(format!("ytdlp-partial-boot-{}.pid", config.generation_id));
+    let _ = std::fs::remove_file(&pid_path);
+
+    let error = pool
+        .start()
+        .await
+        .expect_err("slot 2's pre-hello exit must fail the start");
+    assert_eq!(error.code(), "WORKER_SPAWN_FAILURE");
+
+    // Slot 0's started worker process was terminated during cleanup; slot 1
+    // never started. Neither slot holds a live worker or a retirement record.
+    let pid = wait_for_pid_file(&pid_path).await;
+    wait_for_process_exit(pid).await;
+    let health = pool.health();
+    assert_eq!(health.slots[0].state, SlotState::Absent);
+    assert_eq!(health.slots[1].state, SlotState::Absent);
+    assert_eq!(health.retires, 0);
+    pool.shutdown().await.unwrap();
 }

@@ -39,6 +39,21 @@ def write_frame(
     sys.stdout.buffer.flush()
 
 
+def report_pid(args: list[str]) -> None:
+    """Write this worker's PID to the first `report-pid:<path>` argument.
+
+    Cancellation tests read the PID back so they can assert the worker
+    process actually exited after the request was cancelled, rather than
+    only observing slot health. Defined before the top-level scenario
+    dispatch because the `request-slow` branch reports at module level.
+    """
+    for argument in args:
+        if argument.startswith("report-pid:"):
+            with open(argument[len("report-pid:"):], "w", encoding="utf-8") as handle:
+                handle.write(str(os.getpid()))
+            return
+
+
 worker_id = os.environ["YTDLP_WORKER_ID"]
 if worker_id == "slow-start":
     # Delay hello so both boot and lazy replacement pay the handshake cost.
@@ -121,6 +136,7 @@ elif worker_id == "request-slow":
     # real worker, this fixture does not read frames while it executes, so the
     # cooperative cancel frame cannot be proven to apply and the worker is
     # retired after the bounded grace period.
+    report_pid(request["payload"]["args"])
     time.sleep(120)
 elif worker_id == "descendant-timeout":
     heartbeat = str(request["payload"]["args"][0])
@@ -196,21 +212,35 @@ def sleep_arg(args: list[str]) -> float | None:
     return None
 
 
-def run_default(request_id: str, args: list[str]) -> None:
+def run_default(request_id: str, args: list[str], request_temp: str | None = None) -> None:
     """Write a default-scenario result with the worker_id in-band.
 
     The result frame's stdout field is the in-band channel the Rust pool
     tests read to learn which worker served the request (never plain-text
     stdout, which is the binary protocol channel). Request args optionally
-    drive a `sleep:<seconds>` delay and a `crash:eof` abort (immediate EOF
-    on the result, the same semantics as the crash-eof worker_id scenario).
+    drive a `sleep:<seconds>` delay, a `crash:eof` abort (immediate EOF
+    on the result, the same semantics as the crash-eof worker_id scenario),
+    a `report-pid:<path>` write of this worker's process id, and a
+    `lock-temp` hold (Windows: an exclusive lock on a file inside the
+    controller-owned request directory, kept open while the worker sleeps,
+    so the controller's cleanup observes TEMP_CLEANUP_FAILURE).
     """
     for argument in args:
         if argument == "crash:eof":
             sys.exit(17)
+    report_pid(args)
     delay = sleep_arg(args)
     if delay is not None:
         time.sleep(delay)
+    lock_handle = None
+    if "lock-temp" in args and request_temp and sys.platform == "win32":
+        # Hold an open handle inside the controller-owned request directory:
+        # Python opens files without FILE_SHARE_DELETE, so any live handle
+        # blocks the directory's removal and the controller observes
+        # TEMP_CLEANUP_FAILURE at settle time.
+        lock_handle = open(os.path.join(request_temp, "locked.bin"), "w")
+        lock_handle.write("x")
+        lock_handle.flush()
     write_frame(
         "result",
         request_id,
@@ -220,6 +250,10 @@ def run_default(request_id: str, args: list[str]) -> None:
             "stderr": "",
         },
     )
+    if lock_handle is not None:
+        # Keep the handle open past the controller's settle attempt, like the
+        # request-timeout scenario keeps the worker alive.
+        time.sleep(600)
 
 
 def next_default_frame() -> dict | None:
@@ -250,7 +284,12 @@ else:
     # The first request is `request`; its request_id may have been reassigned
     # by a scenario above (e.g. request-id-mismatch), so it is not re-derived
     # from the frame. Further run frames keep the warm worker serving serial
-    # requests.
-    run_default(request_id, run_args(request))
+    # requests. The run payload's request_temp is forwarded so args-driven
+    # scenarios (lock-temp) can act on the controller-owned directory.
+    run_default(request_id, run_args(request), request["payload"].get("request_temp"))
     while (frame := next_default_frame()) is not None:
-        run_default(str(frame["request_id"]), run_args(frame))
+        run_default(
+            str(frame["request_id"]),
+            run_args(frame),
+            frame["payload"].get("request_temp"),
+        )

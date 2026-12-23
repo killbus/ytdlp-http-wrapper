@@ -203,6 +203,8 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
         return;
     };
     let parent = tempfile::tempdir().unwrap();
+    let pid_dir = tempfile::tempdir().unwrap();
+    let pid_path = pid_dir.path().join("worker.pid");
     let manager = Arc::new(ResidentWorkerManager::for_config(runtime_fixture_config(
         python,
         "request-slow",
@@ -221,7 +223,13 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
 
     let active = tokio::spawn(executor::execute(
         RunRequest {
-            args: vec!["fixture".into()],
+            args: vec![
+                "fixture".into(),
+                // The slow fixture reports its pid here, so the assertions
+                // below can prove the worker OS process actually exited after
+                // cancellation instead of only reading manager status (AC5).
+                format!("report-pid:{}", pid_path.display()),
+            ],
             // Far longer than the test's own bound: if cancellation is not
             // observed, the request would run for two minutes.
             timeout_seconds: Some(120),
@@ -234,6 +242,9 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
     )
     .await
     .expect("the slow fixture request should lease the worker");
+    // The pid report lands once the run frame is being executed, so the abort
+    // below deterministically cancels an in-flight request.
+    let worker_pid = wait_for_pid_file(&pid_path).await;
 
     // Dropping the handler closes the reply channel, exactly like a client that
     // disconnects mid-request.
@@ -247,6 +258,9 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
     .await
     .expect("a cancelled request must retire its worker instead of running to the deadline");
     assert_eq!(manager.status().await, ResidentWorkerManagerStatus::Empty);
+    // The worker OS process was terminated and reaped by the cancellation
+    // containment (AC5: worker PID exited, not just slot retirement).
+    wait_for_process_exit(worker_pid).await;
 
     // Cleanup finished before admission was released, and the owned per-request
     // temp directory was reclaimed.
@@ -272,6 +286,86 @@ async fn wait_for_permits(semaphore: Arc<tokio::sync::Semaphore>, expected: usiz
     while semaphore.available_permits() != expected {
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Polls until the process with `pid` no longer exists (bounded), so the
+/// cancellation test can assert the worker's OS process actually exited
+/// instead of only reading manager status (design.md section 8, AC5).
+async fn wait_for_process_exit(pid: u32) {
+    for _ in 0..300 {
+        if !process_exists(pid) {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("process {pid} was still alive 30s after it should have been terminated");
+}
+
+/// Waits for a worker's pid report and parses it (bounded).
+async fn wait_for_pid_file(path: &Path) -> u32 {
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "worker did not report its pid within 10s: {}",
+        path.display()
+    );
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .expect("tasklist must be available on Windows");
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(not(windows))]
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// AC5 (design.md section 8, Windows): a worker holding an open handle inside
+/// the controller-owned request directory makes `RequestTemp::settle()` fail
+/// with `TEMP_CLEANUP_FAILURE`; the resident bridge must close admission
+/// (`state.begin_shutdown()`), mirroring the CLI supervisor contract.
+#[cfg(windows)]
+#[tokio::test]
+async fn resident_temp_cleanup_failure_closes_admission() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping resident temp-cleanup test because Python is unavailable");
+        return;
+    };
+    let parent = tempfile::tempdir().unwrap();
+    let manager = Arc::new(ResidentWorkerManager::for_config(runtime_fixture_config(
+        python,
+        "resident-lock-temp",
+    )));
+    let state = state_with(Some(manager), Some(parent.path().into()));
+    state.backend.start().await.unwrap();
+
+    let (status, payload) =
+        post_run(&state, r#"{"args":["lock-temp"],"timeout_seconds":45}"#).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(payload["code"], "TEMP_CLEANUP_FAILURE");
+    // Admission is closed, exactly like the CLI supervisor's cleanup-failure
+    // contract. `state.shutdown` is pub(crate), so the closure is observed
+    // through the public `shutdown_requested()` waiter.
+    let closed = timeout(Duration::from_secs(5), state.shutdown_requested()).await;
+    assert!(closed.is_ok(), "TEMP_CLEANUP_FAILURE must close admission");
+    state.backend.shutdown().await;
 }
 #[tokio::test]
 async fn unavailable_resident_backend_rejects_without_cli_fallback() {

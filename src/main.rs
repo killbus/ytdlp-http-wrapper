@@ -233,9 +233,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         "starting ytdlp-http-wrapper"
     );
 
-    if let Some(ref denied) = cli.denied_args {
-        info!(denied_args = %denied, "DENIED_ARGS configured");
-    }
+    // Boot-time policy validation (design.md section 4.1): clap gives
+    // --denied-args precedence over the DENIED_ARGS environment variable, and
+    // malformed JSON fails fast before runtime installation or server bind.
+    let denied_args = match cli.denied_args.as_deref() {
+        Some(raw) => ytdlp_http_wrapper::executor::parse_denied_args(raw)?,
+        None => ytdlp_http_wrapper::executor::default_denied_args(),
+    };
+    info!(denied_args = ?denied_args, "DENIED_ARGS policy resolved");
 
     let max_concurrent = cli.max_concurrent.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -299,6 +304,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app_state = Arc::new(
         routes::AppState::new(runtime_paths.binary_path.clone(), max_concurrent, temp_dir)
             .with_backend(backend.clone())
+            .with_denied_args(denied_args)
             .with_updates(ytdlp_http_wrapper::online_update::UpdateConfig {
                 runtime: update_config,
                 pool_size: cli.worker_pool_size,
@@ -367,6 +373,18 @@ mod tests {
             python_path_entries: vec![root.join("runtime/python/site-packages")],
             runtime_id: "runtime-fixture-identity".into(),
         }
+    }
+
+    #[test]
+    fn denied_args_policy_is_validated_at_boot() {
+        let cli = cli(&["--denied-args", r#"["--version"]"#]);
+        let raw = cli.denied_args.as_deref().unwrap();
+        assert_eq!(
+            ytdlp_http_wrapper::executor::parse_denied_args(raw).unwrap(),
+            vec!["--version".to_string()]
+        );
+        let error = ytdlp_http_wrapper::executor::parse_denied_args("not-json").unwrap_err();
+        assert!(error.contains("DENIED_ARGS"));
     }
 
     #[test]

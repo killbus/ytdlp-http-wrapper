@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -473,14 +474,10 @@ pub fn finish_online_update(libs_dir: &Path) -> Result<()> {
     if inspect_directory(&backup, &root)?.is_some() {
         // Rename is the commit point. A crash during deletion must not turn a
         // partially deleted old tree into a rollback source on the next boot.
-        let retired = root.join(format!("update-retired-{}", std::process::id()));
-        if retired.exists() {
-            return Err(publish_error(
-                "update-commit",
-                "candidate",
-                "retired path already exists",
-            ));
-        }
+        // A leftover tree from a previous update's failed cleanup (or a same-PID
+        // rerun) must not wedge the commit: allocate a collision-free unique
+        // sibling instead of a static per-PID name (design.md section 4.6).
+        let retired = unique_retired_path(&root);
         fs::rename(&backup, &retired)
             .map_err(|e| publish_error("update-commit", "candidate", e))?;
         if let Err(error) = sync_directory(&root, "update-commit-sync", "candidate") {
@@ -490,9 +487,28 @@ pub fn finish_online_update(libs_dir: &Path) -> Result<()> {
         }
         if let Err(error) = remove_tree_entry(&retired, &root) {
             tracing::warn!(path = %retired.display(), %error, "updated runtime active; retired runtime cleanup failed");
+            // The next online update picks a fresh unique name and succeeds
+            // cleanly; the leftover tree is not a rollback source.
         }
     }
     Ok(())
+}
+
+/// Allocates a collision-free `update-retired-{pid}-{seq}` sibling inside
+/// `root`: an atomic process-local counter plus the PID, looping while the
+/// candidate exists (bounded so a pathological directory cannot spin
+/// forever) (design.md section 4.6).
+fn unique_retired_path(root: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("update-retired-{pid}-{seq}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    root.join(format!("update-retired-{pid}-overflow"))
 }
 
 fn validate_config(config: &RuntimeConfig) -> Result<()> {
@@ -2132,6 +2148,46 @@ mod tests {
             candidate.runtime_id
         );
         assert!(!fixture.root().join("update-backup").exists());
+        fixture.no_staging();
+    }
+
+    #[test]
+    fn online_update_commit_uses_unique_retired_paths_and_survives_leftovers() {
+        // AC7a (design.md section 8): a leftover retired tree from a previous
+        // update's failed cleanup (or a same-PID rerun) must not wedge the
+        // commit, and two commits must allocate distinct retired names.
+        let fixture = Fixture::new();
+        fixture.install(WORKER_SCRIPT);
+
+        // Simulate a leftover from an earlier failed cleanup: a pre-existing
+        // `update-retired-{pid}` directory that the old static naming would
+        // have collided with and errored on.
+        let leftover = fixture
+            .root()
+            .join(format!("update-retired-{}", std::process::id()));
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("sentinel"), b"leftover").unwrap();
+
+        fixture.replace_binary();
+        install_candidate(&fixture.config, WORKER_SCRIPT, Some("2026.09.01")).unwrap();
+        // The pre-existing retired tree must not fail the commit.
+        finish_online_update(&fixture.config.libs_dir).unwrap();
+        assert!(!fixture.root().join("update-backup").exists());
+        assert!(
+            leftover.join("sentinel").exists(),
+            "the unrelated leftover tree must not be deleted"
+        );
+
+        // A second commit in the same process must pick a fresh unique name
+        // and succeed cleanly (previously impossible after a failed cleanup).
+        fixture.replace_binary();
+        install_candidate(&fixture.config, WORKER_SCRIPT, Some("2026.09.01")).unwrap();
+        finish_online_update(&fixture.config.libs_dir).unwrap();
+        assert!(!fixture.root().join("update-backup").exists());
+        assert_eq!(
+            read_manifest(&fixture.root().join("runtime")).unwrap()["plan"]["yt_dlp_version"],
+            "2026.09.23"
+        );
         fixture.no_staging();
     }
 

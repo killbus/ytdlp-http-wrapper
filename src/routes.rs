@@ -17,6 +17,7 @@ pub struct AppState {
     pub semaphore: Arc<Semaphore>,
     pub temp_dir: Option<PathBuf>,
     pub backend: crate::backend::Backend,
+    pub denied_args: Arc<Vec<String>>,
     pub(crate) updater: Option<crate::online_update::OnlineUpdater>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tasks: TaskTracker,
@@ -29,6 +30,7 @@ impl AppState {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             temp_dir,
             backend: crate::backend::Backend::default_backend(),
+            denied_args: Arc::new(executor::denied_args_from_env_or_default()),
             updater: None,
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -39,6 +41,12 @@ impl AppState {
     /// resident backend is only reachable through explicit configuration.
     pub fn with_backend(mut self, backend: crate::backend::Backend) -> Self {
         self.backend = backend;
+        self
+    }
+
+    /// Installs a boot-validated argument policy (design.md section 4.1).
+    pub fn with_denied_args(mut self, denied_args: Vec<String>) -> Self {
+        self.denied_args = Arc::new(denied_args);
         self
     }
 
@@ -68,6 +76,7 @@ impl AppState {
             semaphore: self.semaphore.clone(),
             temp_dir: self.temp_dir.clone(),
             backend: self.backend.clone(),
+            denied_args: self.denied_args.clone(),
             updater: None,
             shutdown: self.shutdown.clone(),
             tasks: self.tasks.clone(),

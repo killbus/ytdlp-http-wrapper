@@ -28,6 +28,7 @@ use tokio::{
     sync::{Mutex, Notify},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
@@ -261,7 +262,12 @@ impl ResidentWorkerPool {
     /// section 6). Already-started slots are skipped, so the call is idempotent
     /// for the happy path, like the manager's `ensure_started`.
     pub async fn start(&self) -> Result<(), ResidentWorkerError> {
-        for slot in &self.core.slots {
+        // Track slots started during THIS call so a failure at slot k shuts
+        // down slots 0..k instead of leaking their workers (design.md
+        // section 4.3, partial-start cleanup).
+        let mut started_slots: Vec<usize> = Vec::new();
+        let mut start_error: Option<ResidentWorkerError> = None;
+        for (index, slot) in self.core.slots.iter().enumerate() {
             if slot.has_worker.load(Ordering::Acquire) {
                 continue;
             }
@@ -270,6 +276,7 @@ impl ResidentWorkerPool {
                 Ok(worker) => {
                     *slot.worker.lock().await = Some(worker);
                     slot.has_worker.store(true, Ordering::Release);
+                    started_slots.push(index);
                 }
                 Err(error) => {
                     warn!(
@@ -277,12 +284,30 @@ impl ResidentWorkerPool {
                         error = %error,
                         "resident worker slot failed to start"
                     );
-                    return Err(ResidentWorkerError::manager_error(
+                    start_error = Some(ResidentWorkerError::manager_error(
                         "WORKER_SPAWN_FAILURE",
                         format!("slot {worker_id}: {error}"),
                     ));
+                    break;
                 }
             }
+        }
+        if let Some(error) = start_error {
+            for index in started_slots {
+                let slot = &self.core.slots[index];
+                let worker = slot.worker.lock().await.take();
+                slot.has_worker.store(false, Ordering::Release);
+                if let Some(worker) = worker {
+                    if let Err(shutdown_error) = worker.shutdown().await {
+                        warn!(
+                            worker_id = %slot.config.worker_id,
+                            error = %shutdown_error,
+                            "resident worker slot shutdown failed during partial-start cleanup"
+                        );
+                    }
+                }
+            }
+            return Err(error);
         }
         self.core.wake.notify_waiters();
         Ok(())
@@ -299,8 +324,27 @@ impl ResidentWorkerPool {
         args: Vec<String>,
         deadline: Instant,
     ) -> Result<RunResponse, ResidentWorkerError> {
+        self.dispatch_with_cancellation(request_id, args, deadline, CancellationToken::new())
+            .await
+    }
+
+    /// Dispatches one admitted request with a caller-owned cancellation
+    /// trigger (design.md section 4.4): cancellation while queued aborts the
+    /// lease wait with `WORKER_CANCELLED`; cancellation during execution is
+    /// forwarded into `ResidentWorker::execute_with_cancellation` so the
+    /// worker process tree is terminated and reaped BEFORE the lease releases
+    /// and the request temp directory settles.
+    pub async fn dispatch_with_cancellation(
+        &self,
+        request_id: &str,
+        args: Vec<String>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunResponse, ResidentWorkerError> {
         self.ensure_accepting()?;
-        let mut lease = self.acquire_lease(Some(deadline)).await?;
+        let mut lease = self
+            .acquire_lease_with_cancellation(Some(deadline), &cancel)
+            .await?;
         // Settle on EVERY exit path (success, error, and cancellation via the
         // lease's Drop): run_leased takes the worker out, so leaving the
         // entry point without settling would drop a warm worker or skip the
@@ -311,11 +355,11 @@ impl ResidentWorkerPool {
                 request_id,
                 args,
                 ExecutionBudget::Deadline(deadline),
+                &cancel,
             )
             .await;
         self.settle(&mut lease, &result, worker).await;
         lease.release();
-        self.core.wake.notify_waiters();
         result
     }
 
@@ -332,37 +376,54 @@ impl ResidentWorkerPool {
         exec_timeout: Option<Duration>,
     ) -> Result<RunResponse, ResidentWorkerError> {
         self.ensure_accepting()?;
-        let mut lease = self.acquire_lease(None).await?;
+        let cancel = CancellationToken::new();
+        let mut lease = self.acquire_lease_with_cancellation(None, &cancel).await?;
         let (result, worker) = self
             .run_leased(
                 &mut lease,
                 request_id,
                 args,
                 ExecutionBudget::RelativeTimeout(exec_timeout),
+                &cancel,
             )
             .await;
         self.settle(&mut lease, &result, worker).await;
         lease.release();
-        self.core.wake.notify_waiters();
         result
     }
 
     /// Waits for a free slot, bounded by the request's absolute deadline
-    /// (design.md section 5 step 3) or unbounded when `deadline` is `None`.
-    /// Wait-loop shape: the `notified()` future is created before scanning,
-    /// slots are scanned, and when none can be leased the dispatch awaits the
-    /// notification; the loop then re-creates the future before rescanning so
-    /// a wakeup between scan and await cannot be missed (a `notify_waiters`
-    /// after the future was created is always observed by the awaiting poll).
-    async fn acquire_lease(
+    /// (design.md section 5 step 3), unbounded when `deadline` is `None`, and
+    /// racing the caller's cancellation trigger. Wait-loop shape: the
+    /// `notified()` future is created AND enabled before scanning (design.md
+    /// section 4.3 armed-before-scan invariant), slots are scanned, and when
+    /// none can be leased the dispatch awaits the already-armed notification;
+    /// the loop re-arms before rescanning so a wakeup between scan and await
+    /// cannot be missed (a `notify_waiters` after `enable()` is always
+    /// observed by the awaiting poll).
+    async fn acquire_lease_with_cancellation(
         &self,
         deadline: Option<Instant>,
+        cancel: &CancellationToken,
     ) -> Result<SlotLease, ResidentWorkerError> {
         let core = Arc::clone(&self.core);
         loop {
-            // Arm before scanning (section 5 step 3) so a release/replacement
-            // that notifies while we scan is not missed.
+            // Arm before scanning (section 4.3): `Notify::notified()` only
+            // observes a notification that happens after `enable()`, so a
+            // release or replenishment that notifies while we scan is not
+            // missed by the awaited poll.
             let notified = core.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Honored before scanning so a waiter woken by shutdown's
+            // notify_waiters() rejects immediately instead of leasing a slot
+            // that the drain is about to claim (design.md section 4.3).
+            if core.shutting_down.load(Ordering::Acquire) {
+                return Err(ResidentWorkerError::manager_error(
+                    "WORKER_MANAGER_SHUTTING_DOWN",
+                    "resident worker pool is shutting down",
+                ));
+            }
             // First slot in index order whose lease is immediately available
             // (design.md section 4: deterministic first-available-in-index-
             // order). The busy flag is the exclusive lease. Any slot (live,
@@ -371,10 +432,22 @@ impl ResidentWorkerPool {
             for (index, slot) in core.slots.iter().enumerate() {
                 if slot
                     .busy
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Acquire)
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_err()
                 {
                     continue; // Slot is leased by another dispatch.
+                }
+                // TOCTOU closure (section 4.3): shutting_down may have been
+                // set between the entry gate and this CAS. Release the slot
+                // and wake the shutdown drain instead of spawning or using a
+                // worker.
+                if core.shutting_down.load(Ordering::SeqCst) {
+                    slot.busy.store(false, Ordering::SeqCst);
+                    core.wake.notify_waiters();
+                    return Err(ResidentWorkerError::manager_error(
+                        "WORKER_MANAGER_SHUTTING_DOWN",
+                        "resident worker pool is shutting down",
+                    ));
                 }
                 core.active_leases.fetch_add(1, Ordering::AcqRel);
                 return Ok(SlotLease {
@@ -385,19 +458,34 @@ impl ResidentWorkerPool {
                     settled: false,
                 });
             }
-            // No immediately-available slot: honor the deadline, then wait for
-            // a wakeup (lease release or replenishment).
-            let now = Instant::now();
-            match deadline {
-                Some(deadline) if now >= deadline => return Err(saturated()),
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(now);
-                    tokio::time::timeout(remaining, notified)
-                        .await
-                        .map_err(|_| saturated())?;
+            // No immediately-available slot: honor cancellation and the
+            // deadline, then wait for a wakeup (lease release or replenishment)
+            // on the already-armed notification.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(ResidentWorkerError::manager_error(
+                        "WORKER_CANCELLED",
+                        "resident request was cancelled while waiting for a worker slot",
+                    ));
                 }
-                None => {
-                    notified.await;
+                wait = async {
+                    match deadline {
+                        Some(deadline) if Instant::now() >= deadline => Err(saturated()),
+                        Some(deadline) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(remaining, notified.as_mut()).await {
+                                Ok(()) => Ok(()), // Wakeup: rescan the slots.
+                                Err(_elapsed) => Err(saturated()),
+                            }
+                        }
+                        None => {
+                            notified.as_mut().await;
+                            Ok(())
+                        }
+                    }
+                } => {
+                    wait?;
                 }
             }
         }
@@ -415,6 +503,7 @@ impl ResidentWorkerPool {
         request_id: &str,
         args: Vec<String>,
         budget: ExecutionBudget,
+        cancel: &CancellationToken,
     ) -> (
         Result<RunResponse, ResidentWorkerError>,
         Option<ResidentWorker>,
@@ -424,35 +513,54 @@ impl ResidentWorkerPool {
         let worker_id = slot.config.worker_id.clone();
 
         // Take the worker, or lazily start a replacement in place before the
-        // execution deadline is (re)measured (design.md section 6).
+        // execution deadline is (re)measured (design.md section 6). The start
+        // races the caller's cancellation trigger (design.md section 4.4): a
+        // cancelled request must not wait out a full worker handshake.
         let mut worker = match slot.worker.lock().await.take() {
             Some(worker) => worker,
-            None => match ResidentWorker::start(slot.config.clone()).await {
-                Ok(worker) => {
-                    slot.has_worker.store(true, Ordering::Release);
-                    *slot
-                        .retired_reason
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                    lease.core.replacements.fetch_add(1, Ordering::AcqRel);
-                    lease.core.wake.notify_waiters();
-                    worker
+            None => {
+                let started = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ResidentWorkerError::manager_error(
+                        "WORKER_CANCELLED",
+                        format!(
+                            "replacement worker for slot {worker_id} was cancelled before start"
+                        ),
+                    )),
+                    started = ResidentWorker::start(slot.config.clone()) => started,
+                };
+                match started {
+                    Ok(worker) => {
+                        slot.has_worker.store(true, Ordering::Release);
+                        *slot
+                            .retired_reason
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                        lease.core.replacements.fetch_add(1, Ordering::AcqRel);
+                        lease.core.wake.notify_waiters();
+                        worker
+                    }
+                    Err(error) if error.code() == "WORKER_CANCELLED" => {
+                        // The dropped start future never stored a worker; the
+                        // lease's release wakes waiters without leaking it.
+                        return (Err(error), None);
+                    }
+                    Err(error) => {
+                        // Retention on failure: the slot keeps its reason until a
+                        // later replacement succeeds (design.md section 6).
+                        warn!(
+                            worker_id = %worker_id,
+                            error = %error,
+                            "resident worker slot replacement failed to start"
+                        );
+                        let err = ResidentWorkerError::manager_error(
+                            "WORKER_REPLACEMENT_FAILURE",
+                            format!("replacement worker for slot {worker_id} failed to start"),
+                        );
+                        return (Err(err), None);
+                    }
                 }
-                Err(error) => {
-                    // Retention on failure: the slot keeps its reason until a
-                    // later replacement succeeds (design.md section 6).
-                    warn!(
-                        worker_id = %worker_id,
-                        error = %error,
-                        "resident worker slot replacement failed to start"
-                    );
-                    let err = ResidentWorkerError::manager_error(
-                        "WORKER_REPLACEMENT_FAILURE",
-                        format!("replacement worker for slot {worker_id} failed to start"),
-                    );
-                    return (Err(err), None);
-                }
-            },
+            }
         };
         // From here the slot's worker is out of the slot; if this lease is
         // dropped before settle (cancellation), the lease's Drop records the
@@ -472,7 +580,15 @@ impl ResidentWorkerPool {
             ExecutionBudget::RelativeTimeout(timeout) => timeout,
         };
         let result = match exec_timeout {
-            Some(timeout) => worker.execute_with_timeout(request_id, args, timeout).await,
+            Some(timeout) => {
+                // Forward the caller's cancellation into the worker so an
+                // in-flight request is contained (cancel frame, bounded
+                // grace, terminate + reap) BEFORE the lease releases and the
+                // temp directory settles (design.md section 4.4).
+                worker
+                    .execute_with_cancellation(request_id, args, timeout, cancel.clone())
+                    .await
+            }
             None => worker.execute(request_id, args).await,
         };
         (result, Some(worker))
@@ -494,12 +610,12 @@ impl ResidentWorkerPool {
         // Replacement-start failure (section 6): the slot never had the
         // replacement worker, its stored worker is still None, and its
         // retired_reason is RETAINED from the original retirement - no new
-        // retirement is recorded here (and retires is not re-counted).
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.code() == "WORKER_REPLACEMENT_FAILURE")
-        {
+        // retirement is recorded here (and retires is not re-counted). A
+        // cancelled replacement start (section 4.4) leaves the slot in the
+        // same untouched shape: nothing was started, nothing to put back.
+        if result.as_ref().err().is_some_and(|error| {
+            error.code() == "WORKER_REPLACEMENT_FAILURE" || error.code() == "WORKER_CANCELLED"
+        }) {
             return;
         }
         // Put-back-iff-healthy (pre-pool manager semantics): the worker's
@@ -519,6 +635,15 @@ impl ResidentWorkerPool {
             Some("WORKER_TIMEOUT") => "WORKER_TIMEOUT",
             Some("WORKER_PROTOCOL_FAILURE") => "WORKER_PROTOCOL_FAILURE",
             Some("WORKER_OUTPUT_LIMIT") => "WORKER_OUTPUT_LIMIT",
+            // A cancelled in-flight request settles as Ok(exit_code = -1)
+            // after terminate_preserving reaped the worker (design.md
+            // section 4.4): record the cancellation reason.
+            None if result
+                .as_ref()
+                .is_ok_and(|response| response.exit_code == -1) =>
+            {
+                "WORKER_CANCELLED"
+            }
             _ => "WORKER_UNHEALTHY",
         };
         self.retire_slot(lease, reason);
@@ -553,19 +678,26 @@ impl ResidentWorkerPool {
 
     /// Stops the pool: admission stops first, then each slot waits out its
     /// lease before shutting down its worker (the manager's single-gate
-    /// shutdown, repeated per slot).
+    /// shutdown, repeated per slot). The shutting-down store precedes the
+    /// immediate `notify_waiters()` so every task queued in
+    /// `acquire_lease_with_cancellation` wakes at once and observes
+    /// `shutting_down == true` (design.md section 4.3).
     pub async fn shutdown(&self) -> Result<(), ResidentWorkerError> {
-        self.core.shutting_down.store(true, Ordering::Release);
+        self.core.shutting_down.store(true, Ordering::SeqCst);
+        self.core.wake.notify_waiters();
         let mut failure = None;
         for slot in &self.core.slots {
-            // Wait for the slot's lease to be released so a running request
-            // finishes before its worker is stopped.
+            // Armed-before-check drain (design.md section 4.3): enable the
+            // wakeup BEFORE reading busy so a release that happens after the
+            // check cannot be lost, then wait out the slot's lease so a
+            // running request finishes before its worker is stopped.
             loop {
-                if !slot.busy.load(Ordering::Acquire) {
+                let notified = self.core.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !slot.busy.load(Ordering::SeqCst) {
                     break;
                 }
-                let notified = self.core.wake.notified();
-                // Wake on a lease release; the loop re-checks busy on top.
                 notified.await;
             }
             let worker = slot.worker.lock().await.take();
@@ -613,15 +745,15 @@ impl fmt::Debug for ResidentWorkerPool {
 /// by the dispatch entry points after settlement; the RAII `Drop` keeps the
 /// release correct if an entry point is cancelled or panics before it.
 ///
-/// Cancellation contract (design.md section 4/6 deviation, documented in the
-/// stage report): if a dispatch future is dropped mid-run, the taken worker
-/// is dropped with it (its process group is reaped by the `ChildWrapper`
-/// drop). The slot is settled on the success/error exit paths by the entry
-/// points (`settle`) and on cancellation by this `Drop`: the lease flag is
-/// cleared and the slot records the retirement with
-/// `WORKER_PROTOCOL_FAILURE` (the section 6 reason vocabulary has no
-/// cancellation code; the request was interrupted the same way a worker that
-/// stops speaking protocol is).
+/// Cancellation contract (design.md section 4.4): in-flight requests are
+/// cancelled cooperatively through `execute_with_cancellation`, which
+/// terminates and reaps the worker BEFORE settle removes the request temp
+/// directory. This `Drop` remains the fallback for a dispatch future dropped
+/// by an external owner (e.g. a task abort): the taken worker is dropped with
+/// the future (its process group is reaped by the `ChildWrapper` drop) and
+/// the slot records the retirement with `WORKER_PROTOCOL_FAILURE` (the
+/// section 6 reason vocabulary has no cancellation code; from the slot's
+/// view the worker stopped speaking protocol mid-request).
 struct SlotLease {
     core: Arc<PoolCore>,
     slot_index: usize,
@@ -651,7 +783,12 @@ impl SlotLease {
         self.core.active_leases.fetch_sub(1, Ordering::AcqRel);
         self.core.slots[self.slot_index]
             .busy
-            .store(false, Ordering::Release);
+            .store(false, Ordering::SeqCst);
+        // Wake waiters on EVERY exit path (design.md section 4.3): normal
+        // completion, error exit, cancellation, and panic drop all reach this
+        // release, so the notification after the busy store cannot strand a
+        // queued acquire or a shutdown drain.
+        self.core.wake.notify_waiters();
     }
 }
 

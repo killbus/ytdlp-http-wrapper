@@ -144,3 +144,131 @@ async fn update_aliases_never_fall_through_to_a_download_backend() {
         assert_eq!(body(response).await["code"], "UPDATE_ARGUMENTS");
     }
 }
+
+#[tokio::test]
+async fn configured_denied_args_policy_is_enforced_from_state() {
+    let state = Arc::new(
+        AppState::new(PathBuf::from("non-existent-yt-dlp"), 1, None)
+            .with_denied_args(vec!["--version".to_string()]),
+    );
+    let response = routes::app(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/run")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"args": ["--version"]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let payload = body(response).await;
+    assert_eq!(payload["code"], "ARG_REJECTED");
+    assert!(payload["error"]
+        .as_str()
+        .is_some_and(|message| message.contains("--version")));
+    assert_eq!(state.semaphore.available_permits(), 1);
+
+    // An empty blocklist allows everything through to the backend.
+    let permissive = Arc::new(
+        AppState::new(PathBuf::from("non-existent-yt-dlp"), 1, None).with_denied_args(Vec::new()),
+    );
+    let response = routes::app(permissive)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/run")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"args": ["--exec", "x"]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body(response).await["code"], "SPAWN_FAILURE");
+}
+
+#[tokio::test]
+async fn default_policy_blocks_new_aliases_and_optparse_prefixes() {
+    for args in [
+        vec!["--exe"],
+        vec!["--exec-b", "code"],
+        vec!["--config-location", "path"],
+        vec!["--ppa", "ppa"],
+        vec!["--netrc-cmd", "cmd"],
+        vec!["--downloader-a", "x"],
+    ] {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"args": args}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body(response).await["code"], "ARG_REJECTED");
+    }
+    // Distinct valid flags stay allowed and reach the backend spawn path.
+    for args in [vec!["--downloader", "aria2c"], vec!["--cookies", "f"]] {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"args": args}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body(response).await["code"], "SPAWN_FAILURE");
+    }
+}
+
+#[tokio::test]
+async fn abbreviated_update_requests_are_rejected_before_dispatch() {
+    for args in [
+        vec!["-Uv"],
+        vec!["-vU"],
+        vec!["--upd"],
+        vec!["--up"],
+        vec!["--update-to=stable"],
+        vec!["--update", "https://example.org/video"],
+    ] {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"args": args}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body(response).await["code"], "UPDATE_ARGUMENTS");
+    }
+    // Unrelated --u* flags are not update requests.
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/run")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"args": ["--username", "user"]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body(response).await["code"], "SPAWN_FAILURE");
+}

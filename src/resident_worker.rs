@@ -401,13 +401,18 @@ impl ResidentWorker {
         request_temp: &Path,
     ) -> Result<RunResponse, ResidentWorkerError> {
         // The run payload carries the controller-owned request directory; the
-        // worker only borrows it for the duration of the request.
+        // worker only borrows it for the duration of the request. Windows
+        // verbatim prefixes are stripped so the child's TMPDIR uses normal
+        // Win32 syntax (process-lifecycle.md: PyInstaller fails to create
+        // extraction directories with verbatim TEMP paths).
         let frame = Frame::new(
             MessageType::Run,
             request_id,
             json!({
                 "args": args,
-                "request_temp": request_temp.to_string_lossy().into_owned(),
+                "request_temp": normalize_child_temp_path(request_temp)
+                    .to_string_lossy()
+                    .into_owned(),
             }),
         )
         .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
@@ -755,6 +760,30 @@ fn cancellation_frame(request_id: &str) -> Result<Frame, crate::worker_protocol:
     Frame::new(MessageType::Cancel, request_id, json!({}))
 }
 
+/// Strips Windows verbatim `\\?\` and `\\?\UNC\` prefixes from a temp path so
+/// the resident worker receives normal Win32 syntax, matching the CLI
+/// supervisor's `child_temp_path` (design.md section 4.4). Identity on other
+/// platforms.
+fn normalize_child_temp_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        const VERBATIM: &str = r"\\?\";
+        const VERBATIM_UNC: &str = r"\\?\UNC\";
+        let text = path.as_os_str().to_string_lossy();
+        if let Some(rest) = text.strip_prefix(VERBATIM_UNC) {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = text.strip_prefix(VERBATIM) {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(unix)]
 async fn wait_for_group(pgid: i32) -> std::io::Result<()> {
     use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
@@ -782,9 +811,10 @@ fn join_python_path(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::cancellation_frame;
+    use super::{cancellation_frame, normalize_child_temp_path};
     use crate::worker_protocol::MessageType;
     use serde_json::json;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn cancellation_uses_envelope_request_id_and_empty_payload() {
@@ -793,5 +823,31 @@ mod tests {
         assert_eq!(frame.message_type, MessageType::Cancel);
         assert_eq!(frame.request_id, "request-42");
         assert_eq!(frame.payload, json!({}));
+    }
+
+    #[test]
+    fn child_temp_path_normalization_strips_windows_verbatim_prefixes() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_child_temp_path(Path::new(r"C:\tmp\req")),
+                PathBuf::from(r"C:\tmp\req")
+            );
+            assert_eq!(
+                normalize_child_temp_path(Path::new(r"\\?\C:\tmp\req")),
+                PathBuf::from(r"C:\tmp\req")
+            );
+            assert_eq!(
+                normalize_child_temp_path(Path::new(r"\\?\UNC\server\share\req")),
+                PathBuf::from(r"\\server\share\req")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_child_temp_path(Path::new("/tmp/req")),
+                PathBuf::from("/tmp/req")
+            );
+        }
     }
 }
