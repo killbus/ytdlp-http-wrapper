@@ -1,0 +1,83 @@
+{
+  "round": 1,
+  "scope_summary": "Implemented design.md stages 1-4 for the 8 verified invariant counterexamples: DENIED_ARGS CLI wiring and optparse bypass closure (R1/R2), ResidentWorkerPool lost-wakeup/TOCTOU closure with cancellation-aware dispatch and Windows temp-path parity (R3/R4/R5/R8), resident Python worker temp-isolation/fd-isolation/10MiB output bound (R6), and online-update unique retired paths with bounded activation timeout (R7). Intentionally untouched non-goals per design.md section 9: default BACKEND, approved backend_contract timeout divergence, proptest/hypothesis suites (Child 2), supervisor/manager merge (Child 3), schema-2 plans and uv ownership, and the pre-existing routes::AppState dependency cycles. Verified the prior implementer Stage 2 code on disk, completed the single missing .unwrap() compile fix, closed design-mandated AC3/AC4/AC5 coverage gaps (future-drop cancellation trigger, worker PID-exit assertions) before implementing stages 3-4.",
+  "changes": [
+    {
+      "file": "src/executor.rs",
+      "intent": "Expanded default_denied_args aliases; pub parse_denied_args (strict JSON, actionable error) and denied_args_from_env_or_default; removed OnceLock global; reject_denied_args scans before -- with exact + optparse prefix matching and --downloader exemption; extracted update_requested covering -U, short clusters with U, and --up..--update-to prefixes; unit tests for AC1/AC2.",
+      "spec_clause": "design.md §4.1, 4.2"
+    },
+    {
+      "file": "src/routes.rs",
+      "intent": "AppState gains pub denied_args: Arc<Vec<String>>; AppState::new keeps baseline signature and resolves env-or-default; added with_denied_args; with_updates copies denied_args into execution state.",
+      "spec_clause": "design.md §4.1"
+    },
+    {
+      "file": "src/main.rs",
+      "intent": "Boot-time validation: --denied-args parsed via parse_denied_args (clap precedence over DENIED_ARGS env), invalid JSON exits nonzero before runtime install/bind; validated vector injected via with_denied_args.",
+      "spec_clause": "design.md §4.1"
+    },
+    {
+      "file": "src/online_update.rs",
+      "intent": "execution_state propagates root.denied_args; activation bounded via start_backend_bounded wrapping backend.start() in timeout(remaining) with zero-budget pre-check; TimedOut stops the partial backend and flows into recover_online_update + old-backend restart; StartError keeps baseline failed() contract; AC7b unit tests.",
+      "spec_clause": "design.md §4.1, 4.6"
+    },
+    {
+      "file": "src/resident_worker_pool.rs",
+      "intent": "Armed-before-scan Notify::notified() (pin! + enable()) in acquire_lease_with_cancellation and shutdown; notify_waiters moved into SlotLease::release_inner (every exit path); post-CAS shutting_down re-check; shutdown stores shutting_down then notify_waiters immediately; started_slots cleanup on partial start failure; dispatch_with_cancellation racing cancel against queue/lazy-start/execute; settle records WORKER_CANCELLED; AC3/AC4 tests.",
+      "spec_clause": "design.md §4.3, 4.4"
+    },
+    {
+      "file": "src/resident_worker.rs",
+      "intent": "normalize_child_temp_path strips Windows verbatim paths before sending request_temp; execute_with_cancellation preserves TEMP_CLEANUP_FAILURE and retires cleanly; unit test for normalization.",
+      "spec_clause": "design.md §4.4"
+    },
+    {
+      "file": "src/backend.rs",
+      "intent": "Resident dispatch bridge: per-request CancellationToken; tokio::select! (biased) on reply.closed()/state.shutdown.cancelled() cancels then awaits dispatch to settlement; WORKER_CANCELLED maps to Ok(exit_code=-1); TEMP_CLEANUP_FAILURE/WORKER_TERMINATION_FAILURE call state.begin_shutdown() before returning Failure.",
+      "spec_clause": "design.md §4.4"
+    },
+    {
+      "file": "worker/ytdlp_worker.py",
+      "intent": "YtDlpRuntime.execute captures through _BoundedTextStream (10 MiB UTF-8-safe prefix retention, never raises into yt-dlp); _handle_run saves/restores tempfile.tempdir per request and _restore() is idempotent (restored guard); main() duplicates fd 1/2 for protocol/diagnostics and redirects OS fd 1/2 to os.devnull; Worker unit-test constructor unchanged.",
+      "spec_clause": "design.md §4.5"
+    },
+    {
+      "file": "src/runtime_installer.rs",
+      "intent": "finish_online_update allocates unique update-retired-{pid}-{seq} sibling via unique_retired_path (atomic counter + PID, bounded loop, overflow fallback) instead of static per-PID name; cleanup failure still warns and returns Ok; AC7a test proves pre-existing leftover no longer wedges the commit and second commit succeeds.",
+      "spec_clause": "design.md §4.6"
+    },
+    {
+      "file": "tests/run_contract.rs",
+      "intent": "Added AC1/AC2 integration tests: configured policy enforced from state, default aliases and optparse prefixes rejected, abbreviated update requests rejected; no existing assertions modified.",
+      "spec_clause": "design.md §4.1, 4.2"
+    },
+    {
+      "file": "tests/resident_worker_pool.rs",
+      "intent": "Deterministic AC3/AC4 tests: cancel-queued-wakes-waiter, cancel-active-wakes-shutdown-drain, abort-future-drop wake+retire+process-exit, concurrent dispatch/shutdown/cancel stress with no live worker survival, partial-boot slot cleanup now asserting the started worker OS process exited.",
+      "spec_clause": "design.md §4.3, 4.4"
+    },
+    {
+      "file": "tests/resident_backend.rs",
+      "intent": "AC5: client-cancellation test now asserts worker PID exited after cancellation (report-pid fixture arg) in addition to status/permit/temp-dir assertions; Windows TEMP_CLEANUP_FAILURE admission-closure test retained.",
+      "spec_clause": "design.md §4.4"
+    },
+    {
+      "file": "tests/test_ytdlp_worker.py",
+      "intent": "AC6: sequential requests observe distinct request tempdirs with process-wide temp state restored; subprocess fd-level test writing garbage to OS fd 1/2 keeps protocol framing intact with empty diagnostics; _BoundedTextStream unit tests (cap/prefix, multibyte trim, write-length contract).",
+      "spec_clause": "design.md §4.5"
+    },
+    {
+      "file": "tests/fixtures/resident_worker_runtime.py",
+      "intent": "Additive: report_pid helper writing worker PID to a report-pid:<path> arg; request-slow scenario reports before sleeping; no existing scenario behavior changed.",
+      "spec_clause": "design.md §4.4"
+    },
+    {
+      "file": "tests/fixtures/resident_worker_partial_boot.py",
+      "intent": "Additive: slot 1 reports its PID to a generation-keyed file before hello so the partial-boot test can assert process termination; slot 2 failure behavior unchanged.",
+      "spec_clause": "design.md §4.3"
+    }
+  ],
+  "test_notes": "Behavior coverage: AC1 boot-time DENIED_ARGS validation and propagation (bin + run_contract tests); AC2 optparse prefix/cluster rejection with --downloader exemption and -- sentinel; AC3 queued/active cancellation via CancellationToken and via dispatch-future drop waking waiters and shutdown drains promptly, with slot retirement and worker process reaping; AC4 concurrent dispatch/shutdown/cancel stress asserting zero hangs and no live workers after shutdown, plus partial-boot slot cleanup with process-exit evidence; AC5 in-flight resident cancellation asserting worker PID exit plus Windows locked-temp TEMP_CLEANUP_FAILURE closing admission; AC6 per-request tempfile.tempdir isolation with idempotent restore, subprocess fd-level isolation against garbage OS fd 1/2 writes, and 10 MiB bounded capture with UTF-8-safe prefix; AC7 unique retired-path commits surviving pre-existing leftovers and bounded activation timing out slow backend starts. Gates: cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo test --locked, python -m unittest tests.test_ytdlp_worker -v (19 OK). These tests verify behaviors and error contracts; architectural conformance to design.md module boundaries remains for review judgement.",
+  "finding_responses": []
+}

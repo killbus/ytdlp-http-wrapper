@@ -65,3 +65,9 @@
   Prepare and verify before retiring the old runtime; clean only owned quiescent
   staging. Preserve binary transfer/integrity assertions when removing obsolete
   Python resolver tests. Reject unsupported legacy inputs with migration guidance.
+  `finish_online_update` must allocate unique collision-free `update-retired-{pid}-{seq}`
+  sibling paths so leftover trees from earlier failed cleanups never wedge later
+  commits in the same process. `OnlineUpdater::update` must bound post-swap
+  `backend.start()` inside the remaining request deadline, stopping partial
+  backends (`UPDATE_STOP_FAILURE` on stop failure) and rolling back `update-backup/`
+  on timeout.

@@ -71,3 +71,9 @@ on the JobObject only after successful termination. If that wait times out,
 preserve the wrapper/handle because process-wrap may have a raw-handle blocking
 waiter. Close admission; the executable bounds runtime blocking-thread teardown.
 A functioning Unix init reaper is required, including for zombie group members.
+
+## 8. Resident Worker Pool & Python Worker Invariants
+- `ResidentWorkerPool` waiters (`acquire_lease` and `shutdown`) must arm `Notify::notified()` via `tokio::pin!` + `.enable()` before scanning slot state; `SlotLease::release_inner()` must call `wake.notify_waiters()` on every exit path (normal release, error, or future drop).
+- `acquire_lease` must re-check `shutting_down` after claiming an `Absent`/`Idle` slot, and `shutdown()` must store `shutting_down = true` (`SeqCst`) followed immediately by `notify_waiters()` so no worker can spawn after `shutdown()` returns `Ok(())`. `start()` must shut down already-started slots `0..k` if slot `k` fails.
+- Resident request cancellation must cancel via `CancellationToken` (`dispatch_with_cancellation`) and await settlement before dropping temp ownership or releasing the permit. `TEMP_CLEANUP_FAILURE` and `WORKER_TERMINATION_FAILURE` must close admission (`begin_shutdown()`). Windows verbatim `\\?\` / `\\?\UNC\` prefixes must be stripped from `request_temp` passed to Python workers.
+- `worker/ytdlp_worker.py` must save, set, and idempotently restore `tempfile.tempdir` alongside `cwd` and `TMPDIR`/`TMP`/`TEMP` per request; `main()` must duplicate OS fd 1/2 into dedicated protocol/diagnostic streams and redirect fd 1/2 to `os.devnull`; `YtDlpRuntime.execute` must bound stdout/stderr capture to 10 MiB UTF-8-safe prefixes (`_BoundedTextStream`) without raising into `yt-dlp`.
