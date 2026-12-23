@@ -1,0 +1,4 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/wrapper/backend/index.md", "reason": "Wrapper backend quality check gates and contract invariants"}
+{"file": ".trellis/spec/wrapper/backend/process-lifecycle.md", "reason": "Verify process reaping, temp cleanup, and admission-closing compliance"}
+{"file": ".trellis/spec/wrapper/backend/dependency-sources.md", "reason": "Verify online update recovery/commit invariants"}

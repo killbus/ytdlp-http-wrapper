@@ -1,0 +1,30 @@
+{
+  "id": "invariants-proptest-perf-hardening",
+  "name": "invariants-proptest-perf-hardening",
+  "title": "Invariants hardening, property tests, and safe dedup/perf",
+  "description": "Three-phase hardening preserving all existing features (CLI/resident backends, online updates, schema-2 offline plans): (1) fix 8 verified invariant counterexamples with concurrency/formal checks, (2) convert historical bug fixes into property tests, (3) deduplicate process/temp/resident layers and optimize boot/update/hotpath latency.",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "complex",
+  "package": "wrapper",
+  "priority": "P1",
+  "creator": "killbus",
+  "assignee": "killbus",
+  "createdAt": "2026-12-23",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-23-invariants-and-concurrency-fixes",
+    "12-23-history-bug-property-tests",
+    "12-23-dedup-and-hotpath-perf"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
