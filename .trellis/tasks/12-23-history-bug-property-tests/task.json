@@ -3,7 +3,7 @@
   "name": "history-bug-property-tests",
   "title": "Convert historical bug fixes and invariants into property tests",
   "description": "Add proptest and hypothesis property tests covering all 7 property-testable historical bug classes plus stateful pool/supervisor/protocol models while keeping CI/OS-kernel smoke tests intact.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": "complex",
   "package": "wrapper",
