@@ -1882,7 +1882,7 @@ mod tests {
         corrupt_published: bool,
     }
 
-    enum Reply {
+    pub(super) enum Reply {
         Output { body: Vec<u8>, exit: i32 },
         Execute,
         Missing,
@@ -1895,7 +1895,7 @@ mod tests {
         static INJECTIONS: RefCell<Injections> = RefCell::new(Injections::default());
     }
 
-    struct ResetInjections;
+    pub(super) struct ResetInjections;
 
     impl Drop for ResetInjections {
         fn drop(&mut self) {
@@ -1903,7 +1903,10 @@ mod tests {
         }
     }
 
-    fn inject(commands: Option<Vec<Reply>>, faults: Vec<&'static str>) -> ResetInjections {
+    pub(super) fn inject(
+        commands: Option<Vec<Reply>>,
+        faults: Vec<&'static str>,
+    ) -> ResetInjections {
         INJECTIONS.with(|state| {
             *state.borrow_mut() = Injections {
                 commands: commands.map(Into::into),
@@ -2053,7 +2056,7 @@ mod tests {
         })
     }
 
-    fn response(body: impl AsRef<[u8]>, status: u16, exit: i32) -> Reply {
+    pub(super) fn response(body: impl AsRef<[u8]>, status: u16, exit: i32) -> Reply {
         let mut body = body.as_ref().to_vec();
         body.extend_from_slice(format!("\n{status:03}").as_bytes());
         Reply::Output { body, exit }
@@ -3152,5 +3155,435 @@ mod tests {
         std::os::unix::fs::symlink(&outside, staging.path.join("link")).unwrap();
         staging.cleanup().unwrap();
         assert_eq!(fs::read(outside.join("keep")).unwrap(), b"foreign bytes");
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::fs;
+    use std::path::PathBuf;
+
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::tests::{inject, response};
+    use super::{
+        binary_asset_name, curl_to_memory, derive_runtime_id, parse_sums_sha256, persisted_config,
+        resolve_plan_file, stable_version, validate_config, ArtifactKind, ResolvedArtifact,
+        RuntimeConfig, RuntimeErrorCode, RuntimePlan, SourceChannel, MANIFEST_SCHEMA_VERSION,
+    };
+
+    fn base_config() -> RuntimeConfig {
+        RuntimeConfig {
+            libs_dir: PathBuf::from("libs"),
+            plan_path: None,
+            yt_dlp_version: "2025.12.01".into(),
+            python_release_tag: None,
+            python_request: Some("3.12".into()),
+            uv_path: PathBuf::from("uv"),
+            worker_yt_dlp_version: Some("2025.12.01".into()),
+        }
+    }
+
+    fn version_strategy() -> impl Strategy<Value = String> {
+        (2000u32..=2099, 1u32..=12, 1u32..=31)
+            .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}"))
+    }
+
+    fn base_plan() -> RuntimePlan {
+        RuntimePlan {
+            yt_dlp_version: "2025.12.01".into(),
+            python_request: Some("3.12".into()),
+            artifacts: vec![ResolvedArtifact {
+                name: "yt-dlp".into(),
+                kind: ArtifactKind::Wheel,
+                source: SourceChannel::PyPI,
+                resolved_tag: "2025.12.01".into(),
+                url: "https://example.test/yt-dlp.whl".into(),
+                sha256: "a".repeat(64),
+            }],
+            offline: false,
+            wheelhouse: None,
+            environment: json!({"platform": "linux"}),
+            uv_path: PathBuf::from("uv"),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn validate_config_enforces_field_and_version_invariants(
+            version in version_strategy(),
+            padding in prop::string::string_regex("\\s{1,3}").unwrap(),
+        ) {
+            let mut config = base_config();
+            config.yt_dlp_version = version.clone();
+            config.worker_yt_dlp_version = Some(version.clone());
+            prop_assert!(validate_config(&config).is_ok());
+
+            config.worker_yt_dlp_version = None;
+            prop_assert!(validate_config(&config).is_ok());
+
+            let mut blank_version = base_config();
+            blank_version.yt_dlp_version = padding.clone();
+            blank_version.worker_yt_dlp_version = None;
+            prop_assert_eq!(
+                validate_config(&blank_version).unwrap_err().code(),
+                RuntimeErrorCode::ConfigInvalid.as_str()
+            );
+
+            let mut release_tag = base_config();
+            release_tag.yt_dlp_version = version.clone();
+            release_tag.python_release_tag = Some("cpython-3.12.0".into());
+            release_tag.worker_yt_dlp_version = None;
+            prop_assert_eq!(
+                validate_config(&release_tag).unwrap_err().code(),
+                RuntimeErrorCode::ConfigInvalid.as_str()
+            );
+
+            let mut blank_python = base_config();
+            blank_python.yt_dlp_version = version.clone();
+            blank_python.python_request = Some(padding);
+            blank_python.worker_yt_dlp_version = None;
+            prop_assert_eq!(
+                validate_config(&blank_python).unwrap_err().code(),
+                RuntimeErrorCode::ConfigInvalid.as_str()
+            );
+
+            let mut mismatch = base_config();
+            mismatch.worker_yt_dlp_version = Some(format!("0.{version}"));
+            mismatch.yt_dlp_version = version;
+            prop_assert_eq!(
+                validate_config(&mismatch).unwrap_err().code(),
+                RuntimeErrorCode::VersionMismatch.as_str()
+            );
+        }
+    }
+
+    fn invalid_version_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            1 => (0u32..=1999, 1u32..=12, 1u32..=31)
+                .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}")),
+            1 => (2000u32..=2099, prop_oneof![Just(0u32), Just(13u32)], 1u32..=31)
+                .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}")),
+            1 => (2000u32..=2099, 1u32..=12, prop_oneof![Just(0u32), Just(32u32)])
+                .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}")),
+            1 => (2000u32..=2099, 1u32..=12).prop_map(|(year, month)| format!("{year}.{month:02}")),
+            1 => (2000u32..=2099, 1u32..=12, 1u32..=31)
+                .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}.{year}")),
+            1 => (2000u32..=2099, 1u32..=12, 1u32..=31)
+                .prop_map(|(year, month, day)| format!("{year}.{month:02}.{day:02}x")),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn stable_version_parses_and_orders_chronologically(
+            first in (2000u32..=2099, 1u32..=12, 1u32..=31),
+            second in (2000u32..=2099, 1u32..=12, 1u32..=31),
+            pad_first in prop::bool::ANY,
+            pad_second in prop::bool::ANY,
+            invalid in invalid_version_strategy(),
+        ) {
+            let format_version = |(year, month, day): (u32, u32, u32), padded| {
+                if padded {
+                    format!("{year}.{month:02}.{day:02}")
+                } else {
+                    format!("{year}.{month}.{day}")
+                }
+            };
+            let first_text = format_version(first, pad_first);
+            let second_text = format_version(second, pad_second);
+            prop_assert_eq!(stable_version(&first_text).unwrap(), first);
+            prop_assert_eq!(stable_version(&second_text).unwrap(), second);
+            prop_assert_eq!(
+                stable_version(&first_text).unwrap() <= stable_version(&second_text).unwrap(),
+                first <= second
+            );
+            prop_assert_eq!(
+                stable_version(&format_version(first, pad_first)).unwrap(),
+                stable_version(&format_version(first, !pad_first)).unwrap()
+            );
+            prop_assert!(stable_version(&invalid).is_err());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn persisted_config_adopts_online_update_iff_pin_matches(
+            config_version in version_strategy(),
+            plan_version in prop::option::of(version_strategy()),
+            online_from in prop::option::of(version_strategy()),
+            worker_version in prop::option::of(version_strategy()),
+            has_plan_path in prop::bool::ANY,
+            write_manifest in prop::bool::ANY,
+        ) {
+            let fixture = tempfile::tempdir().unwrap();
+            let libs_dir = fixture.path().to_path_buf();
+            if write_manifest {
+                let runtime_dir = libs_dir.join("runtime");
+                fs::create_dir_all(&runtime_dir).unwrap();
+                let manifest = json!({
+                    "schema_version": 2,
+                    "plan": {"yt_dlp_version": plan_version},
+                    "online_update_from": online_from,
+                });
+                fs::write(runtime_dir.join("manifest.json"), manifest.to_string()).unwrap();
+            }
+
+            let mut config = base_config();
+            config.libs_dir = libs_dir;
+            config.plan_path = has_plan_path.then(|| fixture.path().join("plan.json"));
+            config.yt_dlp_version = config_version.clone();
+            config.worker_yt_dlp_version = worker_version.clone();
+            let before = config.clone();
+
+            let after = persisted_config(config);
+            let pin_matches = write_manifest
+                && !has_plan_path
+                && online_from.as_deref() == Some(config_version.as_str());
+
+            prop_assert_eq!(after.libs_dir, before.libs_dir);
+            prop_assert_eq!(after.plan_path, before.plan_path);
+            if pin_matches {
+                if let Some(adopted) = &plan_version {
+                    prop_assert_eq!(&after.yt_dlp_version, adopted);
+                    if worker_version.as_deref() == Some(config_version.as_str()) {
+                        prop_assert_eq!(after.worker_yt_dlp_version, Some(adopted.clone()));
+                    } else {
+                        prop_assert_eq!(after.worker_yt_dlp_version, worker_version);
+                    }
+                } else {
+                    prop_assert_eq!(after.yt_dlp_version, config_version);
+                    prop_assert_eq!(after.worker_yt_dlp_version, worker_version);
+                }
+            } else {
+                prop_assert_eq!(after.yt_dlp_version, config_version);
+                prop_assert_eq!(after.worker_yt_dlp_version, worker_version);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn derive_runtime_id_is_deterministic_and_field_sensitive(
+            version in version_strategy(),
+            python_request in prop::option::of("[a-z]{1,8}"),
+            offline in prop::bool::ANY,
+            worker_hash in "[0-9a-f]{64}",
+        ) {
+            let mut plan = base_plan();
+            plan.yt_dlp_version = version.clone();
+            plan.python_request = python_request.clone();
+            plan.offline = offline;
+
+            let id = derive_runtime_id(&plan, &worker_hash).unwrap();
+            prop_assert_eq!(derive_runtime_id(&plan, &worker_hash).unwrap(), id.clone());
+            let id_prefix = format!("yt-dlp-{}-uv-", version);
+            prop_assert!(id.starts_with(&id_prefix));
+
+            let mut mutated = plan.clone();
+            mutated.yt_dlp_version = format!("{version}-x");
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.python_request = python_request
+                .map(|request| format!("{request}x"))
+                .or_else(|| Some("3.13".into()));
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.offline = !plan.offline;
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.wheelhouse = Some(PathBuf::from("wheelhouse"));
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.artifacts[0].sha256 = "b".repeat(64);
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.artifacts[0].name = "yt-dlp-other".into();
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let mut mutated = plan.clone();
+            mutated.environment["variant"] = json!(offline);
+            prop_assert_ne!(derive_runtime_id(&mutated, &worker_hash).unwrap(), id.clone());
+
+            let other_hash = format!("{worker_hash}0");
+            prop_assert_ne!(derive_runtime_id(&plan, &other_hash).unwrap(), id.clone());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn resolve_plan_file_enforces_schema2_contract(
+            version in version_strategy(),
+            sha in "[0-9a-fA-F]{64}",
+            scheme in prop_oneof![Just("https://"), Just("file://")],
+            binary_only in prop::bool::ANY,
+            wheel_first in prop::bool::ANY,
+            offline in prop::option::of(prop::bool::ANY),
+            with_wheelhouse in prop::bool::ANY,
+        ) {
+            let fixture = tempfile::tempdir().unwrap(); let path = fixture.path().join("plan.json");
+            let mut config = base_config(); config.yt_dlp_version = version.clone();
+            let binary_name = binary_asset_name().unwrap();
+            let binary = json!({"name": binary_name, "url": format!("{scheme}downloads/{binary_name}"), "sha256": &sha});
+            let wheel_name = format!("yt_dlp-{version}-py3-none-any.whl");
+            let wheel = json!({"name": wheel_name, "url": format!("https://pypi.org/{wheel_name}"), "sha256": &sha});
+            let artifacts = if binary_only { vec![binary.clone()] }
+                else if wheel_first { vec![wheel.clone(), binary.clone()] }
+                else { vec![binary.clone(), wheel.clone()] };
+            let mut valid = json!({"schema_version": MANIFEST_SCHEMA_VERSION, "yt_dlp": version.clone(), "artifacts": artifacts});
+            if let Some(flag) = offline { valid["offline"] = json!(flag); }
+            if with_wheelhouse { valid["wheelhouse"] = json!(fixture.path().join("wh").display().to_string()); }
+            fs::write(&path, valid.to_string()).unwrap();
+            let plan = resolve_plan_file(&path, &config).unwrap();
+            prop_assert_eq!(plan.artifacts[0].kind, ArtifactKind::Binary);
+            let expected_sha = sha.to_ascii_lowercase();
+            prop_assert_eq!(
+                plan.artifact(ArtifactKind::Binary).unwrap().sha256.as_str(),
+                expected_sha.as_str()
+            );
+            prop_assert_eq!(plan.offline, offline.unwrap_or(false));
+            prop_assert_eq!(plan.wheelhouse.is_some(), with_wheelhouse);
+            if with_wheelhouse {
+                prop_assert!(plan.wheelhouse.as_ref().unwrap().is_absolute());
+            }
+            let mut violations = Vec::new();
+            let mut v = valid.clone(); v["schema_version"] = json!(MANIFEST_SCHEMA_VERSION + 1); violations.push(v);
+            let mut v = valid.clone(); v["python"] = json!("3.12"); violations.push(v);
+            let mut v = valid.clone(); v["yt_dlp"] = json!(format!("{version}-bad")); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"][0]["sha256"] = json!("0".repeat(63)); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"][0]["url"] = json!("http://downloads/binary"); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"][0]["url"] = json!("downloads/binary"); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"].as_array_mut().unwrap().push(binary.clone()); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"][0]["name"] = json!("yt-dlp_unsupported.bin"); violations.push(v);
+            let mut v = valid.clone(); v["offline"] = json!("yes"); violations.push(v);
+            let mut v = valid.clone(); v["wheelhouse"] = json!("relative/wh"); violations.push(v);
+            let mut v = valid.clone(); v["artifacts"] = json!([wheel.clone()]); fs::write(&path, v.to_string()).unwrap();
+            prop_assert_eq!(resolve_plan_file(&path, &config).unwrap_err().code(), RuntimeErrorCode::ResolveFailure.as_str());
+            for violation in &violations {
+                fs::write(&path, violation.to_string()).unwrap();
+                prop_assert_eq!(resolve_plan_file(&path, &config).unwrap_err().code(), RuntimeErrorCode::ConfigInvalid.as_str());
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn parse_sums_sha256_accepts_iff_single_valid_matching_entry(
+            asset in "[a-z]{1,12}",
+            digest in "[0-9a-fA-F]{64}",
+            separator in prop_oneof![Just(" "), Just("  "), Just("\t")],
+            star_prefix in prop::bool::ANY,
+            star_distractor in prop::bool::ANY,
+            distractor_count in 0usize..4,
+            blank_line in prop::bool::ANY,
+        ) {
+            let other_digest = "f".repeat(64);
+            let distractor_asset = format!("{asset}x");
+            let mut lines = Vec::new();
+            for _ in 0..distractor_count {
+                let name = if star_distractor { format!("*{distractor_asset}") } else { distractor_asset.clone() };
+                lines.push(format!("{other_digest}{separator}{name}"));
+            }
+            if blank_line { lines.push(String::new()); }
+            let star = if star_prefix { "*" } else { "" };
+            lines.push(format!("{digest}{separator}{star}{asset}"));
+            let body = lines.join("\n");
+            prop_assert_eq!(parse_sums_sha256(body.as_bytes(), &asset).unwrap(), digest.to_ascii_lowercase());
+            let mut duplicate = lines.clone();
+            duplicate.push(format!("{digest}{separator}{asset}"));
+            prop_assert!(parse_sums_sha256(duplicate.join("\n").as_bytes(), &asset).is_err());
+            let mut conflicting = lines.clone();
+            conflicting.push(format!("{}{separator}{asset}", "e".repeat(64)));
+            prop_assert!(parse_sums_sha256(conflicting.join("\n").as_bytes(), &asset).is_err());
+            let mut extra_field = lines.clone();
+            extra_field.push(format!("{digest}{separator}{asset}{separator}extra"));
+            prop_assert!(parse_sums_sha256(extra_field.join("\n").as_bytes(), &asset).is_err());
+            let mut bad_hash = lines.clone();
+            bad_hash.push(format!("{}{separator}{asset}", "g".repeat(64)));
+            prop_assert!(parse_sums_sha256(bad_hash.join("\n").as_bytes(), &asset).is_err());
+            let missing = format!("{asset}yy");
+            prop_assert!(parse_sums_sha256(body.as_bytes(), &missing).is_err());
+            prop_assert!(parse_sums_sha256(&[0xff, b'\n'], &asset).is_err());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn curl_to_memory_redacts_credentials_query_and_fragment(
+            user in "usr_[a-zA-Z0-9]{12}",
+            pass in "pwd_[a-zA-Z0-9]{12}",
+            query_secret in "qry_[a-zA-Z0-9]{12}",
+            frag_secret in "frg_[a-zA-Z0-9]{12}",
+            exit in 1i32..=99,
+            oversize in prop::bool::ANY,
+            with_path in prop::bool::ANY,
+        ) {
+            let url = if with_path {
+                format!("https://{user}:{pass}@fixtures.invalid/dir/SHA2-256SUMS?tok={query_secret}#{frag_secret}")
+            } else {
+                format!("https://{user}:{pass}@fixtures.invalid?tok={query_secret}#{frag_secret}")
+            };
+            let _reset = if oversize {
+                inject(Some(vec![response(b"oversize", 200, 0)]), vec![])
+            } else {
+                inject(Some(vec![response([], 0, exit)]), vec![])
+            };
+            let error = curl_to_memory(&url, 4).unwrap_err();
+            drop(_reset);
+            prop_assert_eq!(error.code, RuntimeErrorCode::DownloadFailure);
+            for secret in [&user, &pass, &query_secret, &frag_secret] {
+                prop_assert!(!error.message.contains(secret.as_str()));
+            }
+        }
     }
 }

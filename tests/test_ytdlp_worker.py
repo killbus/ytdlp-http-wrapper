@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -561,6 +562,420 @@ class FramingTests(unittest.TestCase):
             with self.subTest(incoming=incoming):
                 with self.assertRaises(ytdlp_worker.ProtocolError):
                     ytdlp_worker.read_frame(io.BytesIO(incoming))
+
+
+# ---------------------------------------------------------------------------
+# R4 Part B (design.md section 4.4, [ASSUMPTION A1]): deterministic seeded
+# property tests over worker/ytdlp_worker.py — framing round-trips under
+# arbitrary chunk splits, fail-closed frame corruption handling, the
+# _BoundedTextStream UTF-8-safe byte budget, and per-request tempdir
+# ownership/restoration. Python 3.10+ standard library only; every case is
+# reproducible via the seed printed on failure (YTDLP_PROP_SEED override).
+# ---------------------------------------------------------------------------
+
+PROP_CASES = 200
+DEFAULT_PROP_SEED = 0x20261224
+
+_PROP_MESSAGE_TYPES = sorted(ytdlp_worker.MESSAGE_TYPES)
+
+# Character pools for generated strings: ASCII, JSON-stressing punctuation,
+# multi-byte CJK/Cyrillic, and 4-byte emoji. No lone surrogates: every
+# generated string must be encodable to UTF-8.
+_PROP_STRING_POOLS = (
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~=",
+    "中文測試字符日本語한국어Привет",
+    "😀🚀🌟🎉🍀🔥",
+)
+
+_PROP_CORRUPTION_CATEGORIES = (
+    "truncated_prefix",
+    "truncated_payload",
+    "zero_length",
+    "oversized_length",
+    "wrong_protocol_version",
+    "unknown_message_type",
+    "empty_request_id",
+    "non_object_payload",
+    "extra_top_level_fields",
+    "invalid_utf8_payload",
+)
+
+
+def _property_seed():
+    raw = os.environ.get("YTDLP_PROP_SEED")
+    return int(raw, 0) if raw else DEFAULT_PROP_SEED
+
+
+def _prop_random_string(rng, min_length, max_length):
+    length = rng.randint(min_length, max_length)
+    pool = rng.choice(_PROP_STRING_POOLS)
+    return "".join(rng.choice(pool) for _ in range(length))
+
+
+def _prop_random_json_value(rng, depth):
+    """Random JSON value with container nesting bounded by `depth` levels."""
+    if depth > 0 and rng.random() < 0.35:
+        if rng.random() < 0.5:
+            return [
+                _prop_random_json_value(rng, depth - 1)
+                for _ in range(rng.randint(0, 4))
+            ]
+        return {
+            _prop_random_string(rng, 0, 8): _prop_random_json_value(rng, depth - 1)
+            for _ in range(rng.randint(1, 4))
+        }
+    roll = rng.random()
+    if roll < 0.2:
+        return None
+    if roll < 0.4:
+        return rng.choice((True, False))
+    if roll < 0.7:
+        return rng.randint(-(2 ** 31), 2 ** 31)
+    return _prop_random_string(rng, 0, 12)
+
+
+def _prop_random_payload(rng):
+    return {
+        _prop_random_string(rng, 0, 8): _prop_random_json_value(rng, 2)
+        for _ in range(rng.randint(0, 4))
+    }
+
+
+def _prop_longest_utf8_prefix(text, limit_bytes):
+    """Independent oracle: the longest prefix of `text` whose UTF-8 encoding
+    fits `limit_bytes`. A budget cut inside a multibyte sequence is trimmed
+    back to the longest valid UTF-8 boundary."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit_bytes:
+        return text
+    keep = encoded[:limit_bytes]
+    while keep:
+        try:
+            return keep.decode("utf-8")
+        except UnicodeDecodeError:
+            keep = keep[:-1]
+    return ""
+
+
+def _prop_build_corrupted_frame(rng, category):
+    """Build one malformed frame byte string for the corruption category."""
+    message_type = rng.choice(_PROP_MESSAGE_TYPES)
+    request_id = _prop_random_string(rng, 1, 64)
+    payload = _prop_random_payload(rng)
+
+    if category == "truncated_prefix":
+        encoded = encoded_frame(message_type, request_id, payload)
+        return encoded[: rng.randint(1, 3)]
+    if category == "truncated_payload":
+        length = rng.randint(1, 2048)
+        body = bytes(rng.randrange(256) for _ in range(length))
+        return struct.pack(">I", length) + body[: rng.randrange(length)]
+    if category == "zero_length":
+        return struct.pack(">I", 0)
+    if category == "oversized_length":
+        # Length header only: proves the rejection happens before any
+        # payload-sized pre-allocation.
+        limit = ytdlp_worker.MAX_FRAME_BYTES
+        return struct.pack(">I", limit + rng.randint(1, 4096))
+    if category == "wrong_protocol_version":
+        # Every candidate compares unequal to PROTOCOL_VERSION (1) under
+        # Python equality; True/1.0 would NOT, so they are excluded.
+        version = rng.choice((0, 2, 3, -1, 999999999, "1", None, [1], {"v": 1}))
+        return encoded_frame(message_type, request_id, payload, version=version)
+    if category == "unknown_message_type":
+        return encoded_frame(f"bogus-{rng.randrange(10 ** 6)}", request_id, payload)
+    if category == "empty_request_id":
+        return encoded_frame(message_type, "", payload)
+    if category == "non_object_payload":
+        return encoded_frame(
+            message_type,
+            request_id,
+            rng.choice(([], "text", 42, None, True, [1, 2])),
+        )
+    if category == "extra_top_level_fields":
+        body = json.dumps(
+            {
+                "protocol_version": ytdlp_worker.PROTOCOL_VERSION,
+                "message_type": message_type,
+                "request_id": request_id,
+                "payload": payload,
+                rng.choice(("unexpected", "extra", "shadow", "z")): rng.choice(
+                    (True, 1, "surprise", None)
+                ),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return struct.pack(">I", len(body)) + body
+    if category == "invalid_utf8_payload":
+        body = bytearray(encoded_frame(message_type, request_id, payload))
+        # 0xFF can never appear in valid UTF-8, so splicing it at any offset
+        # keeps the payload undecodable no matter where it lands.
+        position = rng.randrange(len(body) + 1)
+        body[position:position] = b"\xff"
+        return struct.pack(">I", len(body)) + bytes(body)
+    raise AssertionError(f"unknown corruption category: {category}")
+
+
+class _PropChunkedReader:
+    """Binary reader delivering its payload in random 1..=32-byte chunks,
+    exercising read_frame's short-read handling."""
+
+    def __init__(self, payload, rng, max_chunk_bytes=32):
+        self._payload = payload
+        self._position = 0
+        self._rng = rng
+        self._max_chunk_bytes = max_chunk_bytes
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self._payload) - self._position
+        size = min(size, self._max_chunk_bytes)
+        if size <= 0:
+            return b""
+        take = self._rng.randint(1, size)
+        chunk = self._payload[self._position : self._position + take]
+        self._position += len(chunk)
+        return chunk
+
+
+class _PropTempdirRuntime:
+    """Runtime double recording tempfile.gettempdir()/cwd per request and
+    raising for the request indexes in `fail_at`."""
+
+    version = "fixture-version"
+
+    def __init__(self, fail_at):
+        self.fail_at = fail_at
+        self.observed_tempdirs = []
+        self.observed_cwds = []
+
+    def execute(self, args):
+        index = len(self.observed_tempdirs)
+        self.observed_tempdirs.append(tempfile.gettempdir())
+        self.observed_cwds.append(os.getcwd())
+        if index in self.fail_at:
+            raise RuntimeError("injected property-test failure")
+        return ytdlp_worker.ExecutionResult(
+            exit_code=0,
+            stdout=f"out-{index}",
+            stderr="",
+        )
+
+
+def _prop_run_worker(incoming, runtime):
+    output = io.BytesIO()
+    diagnostics = io.StringIO()
+    worker = ytdlp_worker.Worker(
+        io.BytesIO(incoming),
+        output,
+        diagnostics,
+        lambda: runtime,
+        generation_id="generation-1",
+        worker_id="worker-prop",
+    )
+    status = worker.run()
+    return status, decode_all(output), diagnostics.getvalue()
+
+
+def _prop_restore_env(originals):
+    for key, value in originals.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+class PropertyTests(unittest.TestCase):
+    """R4 Part B (design.md section 4.4): deterministic seeded properties.
+
+    200 generated cases per property; on any failure the message prints
+    `seed=... case=...` — rerun with YTDLP_PROP_SEED set to that seed to
+    reproduce the exact case.
+    """
+
+    def _fail_case(self, seed, case_index, error):
+        self.fail(f"seed={seed:#x} case={case_index}: {type(error).__name__}: {error}")
+
+    def test_frame_round_trip_under_arbitrary_chunk_splits(self):
+        seed = _property_seed()
+        rng = random.Random(seed)
+        for case_index in range(PROP_CASES):
+            try:
+                message_type = rng.choice(_PROP_MESSAGE_TYPES)
+                request_id = _prop_random_string(rng, 1, 64)
+                payload = _prop_random_payload(rng)
+
+                stream = io.BytesIO()
+                ytdlp_worker.write_frame(stream, message_type, request_id, payload)
+                reader = _PropChunkedReader(stream.getvalue(), rng)
+
+                decoded = ytdlp_worker.read_frame(reader)
+                self.assertEqual(
+                    decoded,
+                    {
+                        "protocol_version": ytdlp_worker.PROTOCOL_VERSION,
+                        "message_type": message_type,
+                        "request_id": request_id,
+                        "payload": payload,
+                    },
+                )
+                # The writer emits exactly one frame: the next read is EOF.
+                self.assertIsNone(ytdlp_worker.read_frame(reader))
+            except Exception as error:
+                self._fail_case(seed, case_index, error)
+
+    def test_corrupted_truncated_and_oversized_frames_fail_closed(self):
+        seed = _property_seed()
+        rng = random.Random(seed)
+        deck = []
+        for case_index in range(PROP_CASES):
+            try:
+                if not deck:
+                    deck = list(_PROP_CORRUPTION_CATEGORIES)
+                    rng.shuffle(deck)
+                category = deck.pop()
+                case_bytes = _prop_build_corrupted_frame(rng, category)
+                try:
+                    ytdlp_worker.read_frame(io.BytesIO(case_bytes))
+                except ytdlp_worker.ProtocolError:
+                    pass
+                except Exception as error:
+                    self.fail(
+                        f"[{category}] unhandled {type(error).__name__}: {error!r}"
+                    )
+                else:
+                    self.fail(
+                        f"[{category}] read_frame silently accepted a malformed frame"
+                    )
+            except Exception as error:
+                self._fail_case(seed, case_index, error)
+
+    def test_bounded_text_stream_utf8_prefix_invariant(self):
+        seed = _property_seed()
+        rng = random.Random(seed)
+        for case_index in range(PROP_CASES):
+            try:
+                limit_bytes = rng.randint(0, 256)
+                chunks = [
+                    _prop_random_string(rng, 0, 12) for _ in range(rng.randint(1, 8))
+                ]
+
+                stream = ytdlp_worker._BoundedTextStream(limit_bytes=limit_bytes)
+                for chunk in chunks:
+                    # write() must never raise and must always report the
+                    # incoming length, even once the budget is saturated.
+                    self.assertEqual(stream.write(chunk), len(chunk))
+
+                value = stream.getvalue()
+                self.assertLessEqual(len(value.encode("utf-8")), limit_bytes)
+                self.assertEqual(
+                    value,
+                    _prop_longest_utf8_prefix("".join(chunks), limit_bytes),
+                )
+            except Exception as error:
+                self._fail_case(seed, case_index, error)
+
+    def test_request_tempdir_restore_invariant(self):
+        seed = _property_seed()
+        rng = random.Random(seed)
+        original_cwd = os.getcwd()
+        true_original_tempdir = tempfile.tempdir
+        original_env = {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")}
+        base_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base_dir, True)
+        self.addCleanup(os.chdir, original_cwd)
+        self.addCleanup(setattr, tempfile, "tempdir", true_original_tempdir)
+        self.addCleanup(_prop_restore_env, original_env)
+
+        for case_index in range(PROP_CASES):
+            request_dirs = []
+            expected_tempdir = tempfile.tempdir
+            hidden_key = None
+            try:
+                request_count = rng.randint(1, 5)
+                request_dirs = [
+                    tempfile.mkdtemp(dir=base_dir) for _ in range(request_count)
+                ]
+                # Snapshot the process-wide state the sequence must restore to.
+                expected_tempdir = tempfile.tempdir
+                if rng.random() < 0.5:
+                    hidden_key = rng.choice(("TMPDIR", "TMP", "TEMP"))
+                    os.environ.pop(hidden_key, None)
+                expected_env = {
+                    key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")
+                }
+
+                fail_at = {
+                    index for index in range(request_count) if rng.random() < 0.35
+                }
+                runtime = _PropTempdirRuntime(fail_at)
+                incoming = [encoded_frame("ready", "startup", {})]
+                for index, request_dir in enumerate(request_dirs):
+                    incoming.append(
+                        encoded_frame(
+                            "run",
+                            f"case-{case_index}-request-{index}",
+                            {"args": [f"arg-{index}"], "request_temp": request_dir},
+                        )
+                    )
+                incoming.append(encoded_frame("shutdown", "shutdown-1", {}))
+
+                status, frames, diagnostics = _prop_run_worker(
+                    b"".join(incoming), runtime
+                )
+
+                expected_types = ["hello"]
+                expected_types += [
+                    "error" if index in fail_at else "result"
+                    for index in range(request_count)
+                ]
+                expected_types.append("result")
+                self.assertEqual(status, 0)
+                self.assertEqual(diagnostics, "")
+                self.assertEqual(
+                    [frame["message_type"] for frame in frames], expected_types
+                )
+                for index, request_dir in enumerate(request_dirs):
+                    # During each request, gettempdir() and cwd resolved to
+                    # that request's OWN owned directory.
+                    self.assertEqual(
+                        os.path.abspath(runtime.observed_tempdirs[index]),
+                        os.path.abspath(request_dir),
+                    )
+                    self.assertEqual(
+                        os.path.abspath(runtime.observed_cwds[index]),
+                        os.path.abspath(request_dir),
+                    )
+                    if index in fail_at:
+                        self.assertEqual(
+                            frames[1 + index]["payload"]["code"], "EXECUTION_FAILURE"
+                        )
+                    else:
+                        self.assertEqual(
+                            frames[1 + index]["payload"]["stdout"], f"out-{index}"
+                        )
+                # After the sequence, cwd, tempfile.tempdir and the temp env
+                # variables are restored to their pre-sequence values.
+                self.assertEqual(os.getcwd(), original_cwd)
+                self.assertEqual(tempfile.tempdir, expected_tempdir)
+                for key, value in expected_env.items():
+                    self.assertEqual(os.environ.get(key), value, f"env {key}")
+            except Exception as error:
+                self._fail_case(seed, case_index, error)
+            finally:
+                # Defensive: never leak process-wide state into the next case.
+                os.chdir(original_cwd)
+                tempfile.tempdir = expected_tempdir
+                if hidden_key is not None:
+                    value = original_env[hidden_key]
+                    if value is None:
+                        os.environ.pop(hidden_key, None)
+                    else:
+                        os.environ[hidden_key] = value
+                for request_dir in request_dirs:
+                    shutil.rmtree(request_dir, True)
 
 
 if __name__ == "__main__":

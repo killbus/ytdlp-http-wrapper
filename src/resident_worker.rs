@@ -851,3 +851,81 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::normalize_child_temp_path;
+    use proptest::prelude::*;
+    use std::path::Path;
+
+    fn prop_config() -> ProptestConfig {
+        ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn path_segment() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                6 => prop::char::range('a', 'z'),
+                2 => prop::char::range('0', '9'),
+                1 => Just('-'),
+            ],
+            1..=10,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// The same path classes the CLI supervisor's `child_temp_path` handles:
+    /// verbatim drive, verbatim UNC, standard drive, standard UNC, and POSIX.
+    fn any_temp_path_text() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(vec![
+                "verbatim_drive",
+                "verbatim_unc",
+                "drive",
+                "unc",
+                "posix",
+            ]),
+            prop::collection::vec(path_segment(), 1..=4),
+        )
+            .prop_map(|(class, segments)| {
+                let joined = segments.join("\\");
+                match class {
+                    "verbatim_drive" => format!(r"\\?\C:\{joined}"),
+                    "verbatim_unc" => format!(r"\\?\UNC\server\share\{joined}"),
+                    "drive" => format!(r"C:\{joined}"),
+                    "unc" => format!(r"\\server\share\{joined}"),
+                    _ => format!("/tmp/{joined}"),
+                }
+            })
+    }
+
+    proptest! {
+        #![proptest_config(prop_config())]
+
+        #[test]
+        fn normalize_child_temp_path_matches_supervisor_rules(text in any_temp_path_text()) {
+            let once = normalize_child_temp_path(Path::new(&text));
+            #[cfg(windows)]
+            let out = once.to_string_lossy().into_owned();
+            let twice = normalize_child_temp_path(&once);
+            prop_assert_eq!(twice, once);
+
+            #[cfg(windows)]
+            {
+                prop_assert!(!out.starts_with(r"\\?\"));
+                if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                    prop_assert_eq!(out, format!(r"\\{rest}"));
+                } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                    prop_assert_eq!(out, rest);
+                } else {
+                    prop_assert_eq!(out, text);
+                }
+            }
+        }
+    }
+}

@@ -220,7 +220,9 @@ def run_default(request_id: str, args: list[str], request_temp: str | None = Non
     stdout, which is the binary protocol channel). Request args optionally
     drive a `sleep:<seconds>` delay, a `crash:eof` abort (immediate EOF
     on the result, the same semantics as the crash-eof worker_id scenario),
-    a `report-pid:<path>` write of this worker's process id, and a
+    an `error:business` structured error frame (the pool must surface
+    `FIXTURE_FAILURE` without retiring the worker), a `report-pid:<path>`
+    write of this worker's process id, and a
     `lock-temp` hold (Windows: an exclusive lock on a file inside the
     controller-owned request directory, kept open while the worker sleeps,
     so the controller's cleanup observes TEMP_CLEANUP_FAILURE).
@@ -228,6 +230,14 @@ def run_default(request_id: str, args: list[str], request_temp: str | None = Non
     for argument in args:
         if argument == "crash:eof":
             sys.exit(17)
+    for argument in args:
+        if argument == "error:business":
+            write_frame(
+                "error",
+                request_id,
+                {"code": "FIXTURE_FAILURE", "message": "structured fixture failure"},
+            )
+            return
     report_pid(args)
     delay = sleep_arg(args)
     if delay is not None:
