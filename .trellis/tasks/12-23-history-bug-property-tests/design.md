@@ -117,13 +117,13 @@ Encode all 7 property-testable historical bug classes from `fb29047..HEAD` plus 
     3. `test_bounded_text_stream_utf8_prefix_invariant`: Across 200 random `(limit_bytes in 0..=256, chunks of ASCII + multi-byte CJK/emoji strings)` -> `_BoundedTextStream.write()` never raises, returns `len(chunk)`, `out.encode("utf-8")` length `<= limit_bytes`, and equals the exact longest valid UTF-8 prefix of `"".join(chunks)` whose byte length `<= limit_bytes`.
     4. `test_request_tempdir_restore_invariant`: Across random sequences of `run` frames (succeeding and raising runtime exceptions) with distinct request tempdirs, `tempfile.gettempdir()` inside each request matches that request's owned dir and restores to the original process tempdir afterward.
 - **Part C — `ResidentWorkerPool` Stateful Model (`tests/property_worker_pool.rs`, `[ASSUMPTION A3]`)**:
-  - Uses ONLY public `ResidentWorkerPool`, `ResidentWorkerConfig`, `SlotState`, `PoolHealth` and existing fixture `tests/fixtures/resident_worker_runtime.py`.
+  - Uses ONLY public `ResidentWorkerPool`, `ResidentWorkerConfig`, `SlotState`, `PoolHealth` and fixture `tests/fixtures/resident_worker_runtime.py` (with an additive `error:business` arg branch in `run_default` returning a structured `FIXTURE_FAILURE` error frame without retiring so `DispatchBusinessError` interleaves inside the same stateful pool).
   - `ProptestConfig::with_cases(12)`: generates `pool_size in 1usize..=2` and sequences of `1..=6` `PoolOp` variants:
     - `DispatchOk` (fast echo request)
-    - `DispatchBusinessError` (structured yt-dlp error via fixture; must reuse worker without retiring)
+    - `DispatchBusinessError` (`error:business` arg; must return `Err("FIXTURE_FAILURE")`, keep `health.retires` unchanged, and reuse the warm worker without retiring)
     - `DispatchCrashEof` (`crash:eof` arg; must retire slot and reject request without retry)
-    - `DispatchTimeout` (`sleep:5` with short `timeout = 150ms`; must retire slot)
-    - `DispatchCancel` (`sleep:5` cancelled via `CancellationToken` after 50ms; must return `WORKER_CANCELLED` and retire slot)
+    - `DispatchTimeout` (`sleep:5` with short `timeout = 150ms` after ensuring a warm `Idle` slot-0 precondition when slot 0 is retired; must return `Err("WORKER_TIMEOUT")` and retire slot)
+    - `DispatchCancel` (`sleep:5` cancelled via `CancellationToken` after 50ms once executing in-flight; per the Child 1 CLI-parity contract at `src/resident_worker.rs:351-377` and `src/resident_worker_pool.rs:634-649`, must return `Ok(RunResponse { exit_code: -1, .. })`, record `retired_reason == Some("WORKER_CANCELLED")`, and retire slot)
     - `Shutdown` (shuts down pool)
   - Note on replacement failure coverage: dedicated deterministic `proptest`/model check with a failing-replacement config built from a `ResidentWorkerConfig` whose config-level `worker_path` points at a non-existent worker script (the struct's fields are fully public, so this is pure configuration — no test-only production seam is added) after slot retirement, verifying retired slot stays `SlotState::Retired` with `retired_reason.is_some()` and subsequent shutdown leaves zero live workers.
   - Reference model invariants asserted after **every single step** (and on final teardown):
@@ -145,7 +145,7 @@ Encode all 7 property-testable historical bug classes from `fb29047..HEAD` plus 
      - Valid non-empty `yt_dlp_version`, `python_release_tag: None`, valid `Option<python_request>`, matching `Option<worker_yt_dlp_version>` -> `Ok(())`.
   2. **`resolve_plan_file`**:
      - Valid schema-2 JSON plans (binary-only or binary+wheel in either order, mixed-case valid 64-hex `sha256`, `https://` or `file://` URL, optional boolean `offline`, optional absolute `wheelhouse`) -> `Ok(plan)` with lowercase `sha256`, `artifacts[0].kind == Binary`, and matching `offline`/`wheelhouse`.
-     - Any single violation (`schema_version != 2`, presence of legacy `"python"` key, mismatched `"yt_dlp"`, non-64-hex `sha256`, `http://` or bare URL, duplicate artifact kind, unknown/PBS artifact name, missing binary artifact, non-boolean `offline`, relative `wheelhouse`) -> `Err(ConfigInvalid)`.
+     - Any single schema/field violation (`schema_version != 2`, presence of legacy `"python"` key, mismatched `"yt_dlp"`, non-64-hex `sha256`, `http://` or bare URL, duplicate artifact kind, unknown/PBS artifact name, non-boolean `offline`, relative `wheelhouse`) -> `Err(ConfigInvalid)`; missing binary artifact (`plan.artifact(ArtifactKind::Binary)?` at baseline `src/runtime_installer.rs:633`) -> `Err(ResolveFailure)`.
   3. **`stable_version`**:
      - For arbitrary `year in 2000u32..=2099`, `month in 1u32..=12`, `day in 1u32..=31`, with optional zero-padding (`{:02}` vs `{}`): parses to `Ok((year, month, day))`, and numeric tuple comparison preserves chronological order regardless of zero-padding (fixing string-lexicographic `2026.9.1 > 2026.10.1` bugs).
      - Out-of-range years (`< 2000`), months (`0` or `> 12`), days (`0` or `> 31`), wrong segment counts, or non-digit characters -> `Err(ResolveFailure)`.
