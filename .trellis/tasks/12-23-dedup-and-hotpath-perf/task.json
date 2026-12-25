@@ -3,7 +3,7 @@
   "name": "dedup-and-hotpath-perf",
   "title": "Deduplicate process/temp/resident layers and optimize boot/update/hotpath",
   "description": "Deduplicate process containment, temp ownership, and unused resident facades (~25-35% prod reduction preserving all features) and eliminate redundant runtime probes, serial pool startup, unnecessary no-op update downtime, and double JSON Value allocations.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": "complex",
   "package": "wrapper",
