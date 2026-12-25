@@ -28,7 +28,7 @@ profile or hidden role file.
   responsibilities. Missing anchors -> `BLOCKED`, never `PASS`.
 - Normative hierarchy: (1) `design.md` + `.trellis/spec/wrapper/backend/*.md` (`spec`),
   (2) `[ASSUMPTION A1-A4]` (`assumption`), (3) baseline `BASE_COMMIT` (`baseline`).
-- Verify AC1 production LOC reduction (`>= 20%` vs `5,745` baseline), leaf purity
+- Verify AC1 structural deduplication and net non-growth (`<= 5,745` prod lines vs `9d287cb` baseline per `review/owner-decisions.md`), leaf purity
   of `src/process.rs`, zero new cycles, zero `Cargo.toml`/`Cargo.lock` or protected-file
   edits, streaming `verify_file`, `<= 2` probe count, concurrent `start()` + partial
   cleanup, zero-downtime no-op `/run --update`, and direct typed JSON/protocol frames.

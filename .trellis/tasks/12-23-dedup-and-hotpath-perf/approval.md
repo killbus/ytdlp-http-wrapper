@@ -1,13 +1,14 @@
 # Approval record
 
 - approved: design.md locked as the review yardstick for Child 3 (`12-23-dedup-and-hotpath-perf`)
-- approved_by: owner (session 2026-12-25, after Design Reviewer Round 1 verdict: PASS)
-- design_sha256: DE7D8D34A81ACC27053442DBBE0A93EE3F1D7E3C29B9EB85941D1407C42CF174
+- approved_by: owner (session 2026-12-25, after Design Reviewer Round 1 verdict: PASS; amended 2026-12-25 per owner-decisions.md for AC1 empirical prod-LOC yardstick)
+- design_sha256: 870E27D51D2C5E787148F5C289852782AE8DD028FE3CA982164830EA907C5FB7
 - baseline_source_commit: 9d287cb
-- base_commit_for_review: planning-lock commit recording this approval.md (passed explicitly at dispatch)
+- base_commit_for_review: governance-amendment lock commit recording this approval.md + design.md + reviewer-brief.md + review/owner-decisions.md (passed explicitly at dispatch)
 - assumptions_approved: A1, A2, A3, A4 (design.md §5)
 - review_artifacts:
   - `review/design-findings.json` (round 1, verdict: PASS, D1-D8 all met, done=true)
+  - `review/owner-decisions.md` (2026-12-25 ruling: Option 1 aligning AC1 to verified structural deduplication + net non-growth <= 5,745 baseline prod lines while keeping R1-R5 and AC2-AC6 strictly unchanged)
 
 Notes:
 - Design Reviewer Round 1 returned PASS straight away with all eight rubric items D1-D8 met and zero blocking findings.
