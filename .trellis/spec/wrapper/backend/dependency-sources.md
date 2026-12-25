@@ -67,7 +67,13 @@
   Python resolver tests. Reject unsupported legacy inputs with migration guidance.
   `finish_online_update` must allocate unique collision-free `update-retired-{pid}-{seq}`
   sibling paths so leftover trees from earlier failed cleanups never wedge later
-  commits in the same process. `OnlineUpdater::update` must bound post-swap
-  `backend.start()` inside the remaining request deadline, stopping partial
-  backends (`UPDATE_STOP_FAILURE` on stop failure) and rolling back `update-backup/`
-  on timeout.
+  commits in the same process. `OnlineUpdater::update` must run a supervised
+  pre-lock `--check-online-update` when `runtime/manifest.json` exists so an
+  already-up-to-date check returns `exit_code: 0` without acquiring the write
+  lease or stopping resident workers (re-checking version under the write lease
+  to close concurrent-update races), and must bound post-swap `backend.start()`
+  inside the remaining request deadline, stopping partial backends
+  (`UPDATE_STOP_FAILURE` on stop failure) and rolling back `update-backup/` on
+  timeout. `runtime_installer` verifies artifacts via streaming `std::io::copy`
+  into `Sha256` (single-pass `copy_and_verify` for staged binaries) and keeps
+  environment probes to `<= 2` on install/update (`1` on warm reuse).

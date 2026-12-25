@@ -1,0 +1,89 @@
+{
+  "round": 2,
+  "scope_summary": "Round 2 closes the single blocking finding (F1) from Code Reviewer Round 1 against BASE_COMMIT=803831a: made ExecuteBody private in src/executor.rs and restored the public `pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResponse` signature while retaining direct `(StatusCode, Json<ExecuteBody>)` serialization internally (zero serde_json::Value DOM allocation). All other R1-R5 workstreams, protected-file boundaries, and 6 Windows verification gates remain green.",
+  "changes": [
+    {
+      "file": "src/lib.rs",
+      "intent": "Registered private `mod process;`; kept `mod supervisor;` private and all public module exports unchanged.",
+      "spec_clause": "design.md §2, §3.1"
+    },
+    {
+      "file": "src/process.rs",
+      "intent": "Created strict private leaf module (zero crate::* imports) unifying normalize_child_temp_path, create_owned_temp_dir, close_temp_dir, wrap_contained, Unix child_pgid, adaptive 1ms->20ms wait_for_group, send_sigterm_ignoring_esrch, start_kill_ignoring_esrch, and wait_reaped.",
+      "spec_clause": "design.md §2, §3.1, §4.1"
+    },
+    {
+      "file": "src/supervisor.rs",
+      "intent": "Delegated path normalization, temp create/close, CommandWrap containment, adaptive wait_for_group, and kill/reap helpers to crate::process; moved temp.keep() out of tracing::error! in Resources::drop so preservation is unconditional, with unit test resources_drop_preserves_temp_dir_without_subscriber.",
+      "spec_clause": "design.md §4.1, §5 [ASSUMPTION A4]"
+    },
+    {
+      "file": "src/resident_worker.rs",
+      "intent": "Delegated path normalization, RequestTemp, CommandWrap containment, and terminate() to crate::process; compacted error/frame helpers; switched Ready/Run/Cancel/Shutdown sends to write_typed_frame and execute_inner replies to read_typed_frame into RunReplyPayload without intermediate serde_json::Value DOM.",
+      "spec_clause": "design.md §4.1, §4.2, §4.5"
+    },
+    {
+      "file": "src/worker_protocol.rs",
+      "intent": "Preserved all public Frame/MessageType/ProtocolError/write_frame/read_frame APIs while adding pub(crate) TypedFrame<P>, write_typed_frame, and read_typed_frame sharing the single length-prefix/truncation/size-limit core.",
+      "spec_clause": "design.md §4.2, §4.5"
+    },
+    {
+      "file": "src/executor.rs",
+      "intent": "Round 2 (F1): Kept `ExecuteBody` private (`enum ExecuteBody`), restored `pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResponse`, and kept `ExecuteResponse` private to `fn failure(...)` so all branches return `(StatusCode, Json<ExecuteBody>)` directly without expanding the public API or allocating serde_json::Value.",
+      "spec_clause": "design.md §1, §4.5 #1"
+    },
+    {
+      "file": "src/backend.rs",
+      "intent": "Kept all three public from_config* constructors intact, merged duplicate completion info! logs in reside() into one structured log, and trimmed narrative comment bloat.",
+      "spec_clause": "design.md §4.2"
+    },
+    {
+      "file": "src/resident_worker_manager.rs",
+      "intent": "Kept every public type, variant, and method intact while tightening delegators and comments.",
+      "spec_clause": "design.md §4.2"
+    },
+    {
+      "file": "src/resident_worker_pool.rs",
+      "intent": "Deduplicated dispatch_inner, shared PoolCore::retire_slot and PoolSlot::set_retired_reason between settle and SlotLease::drop, trimmed redundant historical comments, and upgraded start() to concurrent tokio::spawn with concurrent partial-start cleanup.",
+      "spec_clause": "design.md §4.2, §4.4 #1, §5 [ASSUMPTION A2]"
+    },
+    {
+      "file": "src/runtime_installer.rs",
+      "intent": "Added pure-Rust preferred_base_python and pre_probed validate_runtime (probes 4->2 on update/repair, 2->1 on warm reuse), switched verify_file to streaming std::io::copy into HashWriter(Sha256) + single-pass copy_and_verify, consolidated RuntimeErrorCode::err / write_manifest / fetch_latest_pypi_version, added OnlineUpdateCheck + check_online_update + pub(crate) stable_version, updated embedded_worker_identity probe count per A1, and added warm-reuse 1-probe and check_online_update unit tests.",
+      "spec_clause": "design.md §4.3, §4.4 #2, §5 [ASSUMPTION A1]"
+    },
+    {
+      "file": "src/main.rs",
+      "intent": "Added hidden --check-online-update CLI flag mirroring --prepare-online-update and invoking runtime_installer::check_online_update.",
+      "spec_clause": "design.md §4.4 #2, §5 [ASSUMPTION A3]"
+    },
+    {
+      "file": "src/online_update.rs",
+      "intent": "Extracted stop_resident_backend (replacing 5 duplicated blocks) and run_installer_subcommand, added pre-lock check via update_with_checker (zero write lock and zero worker restarts when up to date, plus post-write-lock version race re-check), and added offline AC4 test noop_update_keeps_resident_workers_and_never_blocks_readers.",
+      "spec_clause": "design.md §4.4 #2, §5 [ASSUMPTION A3]"
+    },
+    {
+      "file": "tests/fixtures/resident_worker_runtime.py",
+      "intent": "Added 1-line additive YTDLP_GENERATION_ID == \"slow-start-pool\" slow-start trigger on line 58 for thread-safe multi-slot concurrent start testing.",
+      "spec_clause": "design.md §4.4 #1, §5 [ASSUMPTION A2]"
+    },
+    {
+      "file": "tests/resident_worker_pool.rs",
+      "intent": "Added AC3 test pool_starts_slots_concurrently_and_cleans_up_on_concurrent_failure verifying 3x2s workers start concurrently (< 4.5s) and failed spawns leave all slots Absent.",
+      "spec_clause": "design.md §4.4 #1, §8 AC3"
+    }
+  ],
+  "test_notes": "Re-verified after Round 2 F1 fix: cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo test --locked --lib executor, cargo test --locked --test run_contract --test process_lifecycle, and cargo build --locked --release all pass with zero warnings; LF endings and UTF-8 without BOM JSON verified.",
+  "finding_responses": [
+    {
+      "finding_id": "F1",
+      "disposition": "ACCEPTED",
+      "resolution": "Removed `pub` from `ExecuteBody` and restored `pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResponse` in src/executor.rs, keeping `type ExecuteResponse = (StatusCode, Json<ExecuteBody>)` private to `fn failure(...)` so all branches return `(StatusCode, Json<ExecuteBody>)` directly without expanding the public API or allocating serde_json::Value.",
+      "evidence": [
+        "src/executor.rs:1",
+        "src/executor.rs:80-91",
+        "src/executor.rs:212-220"
+      ]
+    }
+  ]
+}
