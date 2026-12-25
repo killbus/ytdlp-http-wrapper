@@ -1105,3 +1105,78 @@ async fn partial_start_failure_shuts_down_already_started_slots() {
     assert_eq!(health.retires, 0);
     pool.shutdown().await.unwrap();
 }
+
+/// AC3 (design.md section 4.4): concurrent `start()`. Three slots whose
+/// handshakes each pay the fixture's 2s slow-start delay must overlap, so
+/// `start()` completes in well under the >= 6s a serial start would take
+/// (4.5s bound), and all three slots end `Idle`. The failure phase then
+/// proves the concurrent partial-start cleanup: with every spawn failing,
+/// `start()` returns `WORKER_SPAWN_FAILURE` and leaves every attempted slot
+/// `Absent` (no live worker, no retirement record).
+#[tokio::test]
+async fn pool_starts_slots_concurrently_and_cleans_up_on_concurrent_failure() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping pool concurrent-start test because Python is unavailable");
+        return;
+    };
+    // Success phase: all three 2s handshakes run concurrently.
+    let mut config = base_config(python.clone());
+    config.generation_id = "slow-start-pool".into();
+    let pool = ResidentWorkerPool::for_config(&config, 3);
+    let started = std::time::Instant::now();
+    pool.start().await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "three 2s slow-start handshakes must overlap (serial start would take >= 6s): {:?}",
+        elapsed
+    );
+    let health = pool.health();
+    assert_eq!(
+        health.slots,
+        vec![
+            SlotHealth {
+                worker_id: "worker-1".to_owned(),
+                state: SlotState::Idle,
+                retired_reason: None,
+            },
+            SlotHealth {
+                worker_id: "worker-2".to_owned(),
+                state: SlotState::Idle,
+                retired_reason: None,
+            },
+            SlotHealth {
+                worker_id: "worker-3".to_owned(),
+                state: SlotState::Idle,
+                retired_reason: None,
+            },
+        ]
+    );
+    assert_eq!(health.retires, 0);
+    assert_eq!(health.replacements, 0);
+    pool.shutdown().await.unwrap();
+
+    // Failure phase: every concurrent spawn fails (invalid python path), so
+    // cleanup must shut down all started workers concurrently and leave every
+    // attempted slot `Absent`.
+    let mut failing = base_config(python);
+    failing.generation_id = "slow-start-pool".into();
+    failing.python_path = PathBuf::from("definitely-not-a-python-executable");
+    let pool = ResidentWorkerPool::for_config(&failing, 3);
+    let error = pool
+        .start()
+        .await
+        .expect_err("all slots failing must fail the start");
+    assert_eq!(error.code(), "WORKER_SPAWN_FAILURE");
+    let health = pool.health();
+    assert_eq!(
+        health
+            .slots
+            .iter()
+            .map(|slot| slot.state)
+            .collect::<Vec<_>>(),
+        vec![SlotState::Absent, SlotState::Absent, SlotState::Absent]
+    );
+    assert_eq!(health.retires, 0);
+    pool.shutdown().await.unwrap();
+}

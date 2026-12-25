@@ -1,62 +1,39 @@
 use axum::{http::StatusCode, response::IntoResponse, Json};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use serde::Serialize;
+use std::sync::atomic::AtomicU64;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::models::{ErrorResponse, RunRequest};
+use crate::backend::reside;
+use crate::models::{ErrorResponse, RunRequest, RunResponse};
 use crate::routes::AppState;
+use crate::supervisor::supervise;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_request_id() -> String {
-    format!(
-        "request-{}",
-        NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-    )
-}
+const DEFAULT_DENIED_ARGS: &str = "--exec --exec-before-download --alias --config-locations \
+                                   --config-location --load-info-json --plugin-dirs \
+                                   --ffmpeg-location --downloader-args --postprocessor-args \
+                                   --ppa --netrc-cmd";
 
 pub fn default_denied_args() -> Vec<String> {
-    vec![
-        "--exec",
-        "--exec-before-download",
-        "--alias",
-        "--config-locations",
-        "--config-location",
-        "--load-info-json",
-        "--plugin-dirs",
-        "--ffmpeg-location",
-        "--downloader-args",
-        "--postprocessor-args",
-        "--ppa",
-        "--netrc-cmd",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    DEFAULT_DENIED_ARGS.split(' ').map(String::from).collect()
 }
 
-/// Parses the `DENIED_ARGS` JSON array of strings; malformed input is an
-/// error so boot can fail fast instead of silently falling back.
+/// Parses the `DENIED_ARGS` JSON array of strings; malformed input fails boot fast.
 pub fn parse_denied_args(raw: &str) -> Result<Vec<String>, String> {
     serde_json::from_str::<Vec<String>>(raw)
         .map_err(|error| format!("Invalid DENIED_ARGS JSON array of strings: {error}"))
 }
 
-/// Backward-compatible policy resolution for direct `AppState::new` callers
-/// that bypass boot validation in `main.rs` (design.md section 4.1, A2).
+/// Policy resolution for direct `AppState::new` callers bypassing boot validation.
 pub fn denied_args_from_env_or_default() -> Vec<String> {
     match std::env::var("DENIED_ARGS") {
         Ok(raw) => parse_denied_args(&raw).unwrap_or_else(|_| default_denied_args()),
         Err(_) => default_denied_args(),
     }
-}
-
-/// `--downloader` is a distinct allowed yt-dlp option even though
-/// `--downloader-args` is denied; exact denied entries still match first.
-fn is_distinct_allowed_long_flag(key: &str) -> bool {
-    key == "--downloader"
 }
 
 fn reject_denied_args(args: &[String], denied: &[String]) -> Result<(), String> {
@@ -65,58 +42,64 @@ fn reject_denied_args(args: &[String], denied: &[String]) -> Result<(), String> 
     }
     for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
         let key = arg.split('=').next().unwrap_or(arg);
+        // `--downloader` is distinct-allowed even though `--downloader-args` is denied.
+        let denied_prefix = |d: &String| d.starts_with("--") && d.starts_with(key);
         let exact = denied.iter().any(|d| d == key);
         let abbreviated = key.starts_with("--")
             && key.len() > 2
-            && !is_distinct_allowed_long_flag(key)
-            && denied
-                .iter()
-                .any(|d| d.starts_with("--") && d.starts_with(key));
+            && key != "--downloader"
+            && denied.iter().any(denied_prefix);
         if exact || abbreviated {
             return Err(format!(
-                "Argument '{}' is not allowed by DENIED_ARGS policy",
-                key
+                "Argument '{key}' is not allowed by DENIED_ARGS policy"
             ));
         }
     }
     Ok(())
 }
 
-/// A short-option cluster (e.g. `-Uv`, `-vU`) containing the `U` update flag.
-fn short_cluster_contains_u(arg: &str) -> bool {
-    arg.strip_prefix('-')
-        .filter(|rest| !rest.starts_with('-'))
-        .is_some_and(|rest| rest.contains('U'))
-}
-
-/// Detects standalone and Python `optparse`-style abbreviated update
-/// requests (short clusters containing `U`, `--up`..`--update-to` prefixes)
-/// before the `--` end-of-options sentinel (design.md section 4.2).
+/// Detects standalone and `optparse`-abbreviated update requests before `--`.
 fn update_requested(args: &[String]) -> bool {
     args.iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| {
             let key = arg.split('=').next().unwrap_or(arg);
+            // Short-option clusters (e.g. `-Uv`) containing `U` count as updates.
+            let short_cluster_u = arg
+                .strip_prefix('-')
+                .filter(|rest| !rest.starts_with('-'))
+                .is_some_and(|rest| rest.contains('U'));
             key == "-U"
-                || short_cluster_contains_u(arg)
+                || short_cluster_u
                 || (key.starts_with("--")
                     && key.len() >= 4
                     && ("--update".starts_with(key) || "--update-to".starts_with(key)))
         })
 }
 
+/// Untagged `/run` response body serialized straight to the wire (no JSON DOM).
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ExecuteBody {
+    Run(RunResponse),
+    Error(ErrorResponse),
+}
+
+type ExecuteResponse = (StatusCode, Json<ExecuteBody>);
+
 pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResponse {
-    let request_id = next_request_id();
+    let next_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let request_id = format!("request-{next_id}");
     let request_started = Instant::now();
 
     if let Err(message) = reject_denied_args(&payload.args, &state.denied_args) {
+        let backend = state.backend.name();
         warn!(
             request_id,
-            backend = %state.backend.name(),
+            backend,
             log_type = "audit",
             result = "argument_rejected",
-            "{}",
-            message
+            "{message}"
         );
         return failure(StatusCode::UNPROCESSABLE_ENTITY, "ARG_REJECTED", message);
     }
@@ -140,7 +123,7 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
             }
         });
         return match receiver.await {
-            Ok(Ok(response)) => (StatusCode::OK, Json(serde_json::json!(response))),
+            Ok(Ok(response)) => (StatusCode::OK, Json(ExecuteBody::Run(response))),
             Ok(Err(error)) => failure(StatusCode::INTERNAL_SERVER_ERROR, error.code, error.message),
             Err(error) => failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -149,8 +132,7 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
             ),
         };
     }
-    // The tracked supervisor owns this lease through process/temp cleanup, even
-    // if the HTTP handler disappears. An update cannot replace in-use files.
+    // The tracked supervisor owns this lease through process/temp cleanup.
     let runtime_lease = if let Some(updater) = &state.updater {
         Some(tokio::select! {
             lease = updater.active.clone().read_owned() => lease,
@@ -161,15 +143,15 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
     };
     let state = runtime_lease
         .as_ref()
-        .map(|lease| lease.state.clone())
-        .unwrap_or(state);
+        .map_or(state, |lease| lease.state.clone());
     let queue_started = Instant::now();
     let permit = match state.semaphore.clone().acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => {
+            let backend = state.backend.name();
             info!(
                 request_id,
-                backend = %state.backend.name(),
+                backend,
                 queue_ms = queue_started.elapsed().as_millis() as u64,
                 response_ready_ms = request_started.elapsed().as_millis() as u64,
                 result = "shutting_down",
@@ -184,62 +166,36 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
     };
     let queue_ms = queue_started.elapsed().as_millis() as u64;
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    // Absolute deadline anchored at request start: queue time counts against it
+    // (reside hands the worker only the remaining duration).
+    let deadline = request_started + duration;
     match state.backend.clone() {
-        // The CLI backend stays the default; selection happens before dispatch.
         crate::backend::Backend::Cli => {
-            let run_state = state.clone();
-            let run_request_id = request_id.clone();
+            let (s, id) = (state.clone(), request_id.clone());
             state.tasks.spawn(async move {
-                crate::supervisor::supervise(
-                    run_request_id,
-                    payload.args,
-                    duration,
-                    queue_ms,
-                    run_state,
-                    permit,
-                    sender,
-                )
-                .await;
+                supervise(id, payload.args, duration, queue_ms, s, permit, sender).await;
                 drop(runtime_lease);
             });
         }
         crate::backend::Backend::Resident(_) => {
-            // Anchor the absolute deadline at request start (design.md section
-            // 5) so semaphore queue time and the pool's slot wait both count
-            // against it; the pool then hands the worker only the remaining
-            // duration.
-            let deadline = request_started + duration;
-            let run_state = state.clone();
-            let run_request_id = request_id.clone();
+            let (s, id) = (state.clone(), request_id.clone());
             state.tasks.spawn(async move {
-                crate::backend::reside(
-                    run_request_id,
-                    payload.args,
-                    deadline,
-                    queue_ms,
-                    run_state,
-                    permit,
-                    sender,
-                )
-                .await;
+                reside(id, payload.args, deadline, queue_ms, s, permit, sender).await;
                 drop(runtime_lease);
             });
         }
     }
     let response = match receiver.await {
-        Ok(Ok(response)) => (StatusCode::OK, Json(serde_json::json!(response))),
-        Ok(Err(e)) => failure(
-            // SHUTTING_DOWN and pool saturation are both "cannot serve this
-            // request right now" rejections, so both map to 503 (design.md
-            // section 5: WORKER_POOL_SATURATED gets the same treatment).
-            if e.code == "SHUTTING_DOWN" || e.code == "WORKER_POOL_SATURATED" {
+        Ok(Ok(response)) => (StatusCode::OK, Json(ExecuteBody::Run(response))),
+        Ok(Err(e)) => {
+            // SHUTTING_DOWN and pool saturation both map to 503.
+            let status = if matches!(e.code.as_str(), "SHUTTING_DOWN" | "WORKER_POOL_SATURATED") {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
-            },
-            e.code,
-            e.message,
-        ),
+            };
+            failure(status, e.code, e.message)
+        }
         Err(e) => failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             "SUPERVISOR_FAILURE",
@@ -247,26 +203,19 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
         ),
     };
     info!(
-        request_id,
-        backend = %state.backend.name(),
-        queue_ms,
+        request_id, backend = %state.backend.name(), queue_ms,
         response_ready_ms = request_started.elapsed().as_millis() as u64,
-        status = response.0.as_u16(),
-        "Request response ready"
+        status = response.0.as_u16(), "Request response ready"
     );
     response
 }
 
-fn failure(
-    status: StatusCode,
-    code: impl Into<String>,
-    error: String,
-) -> (StatusCode, Json<serde_json::Value>) {
+fn failure(status: StatusCode, code: impl Into<String>, error: String) -> ExecuteResponse {
     (
         status,
-        Json(serde_json::json!(ErrorResponse {
+        Json(ExecuteBody::Error(ErrorResponse {
             error,
-            code: code.into()
+            code: code.into(),
         })),
     )
 }

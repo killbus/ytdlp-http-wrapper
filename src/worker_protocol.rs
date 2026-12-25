@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::io;
@@ -61,13 +61,56 @@ impl Frame {
     }
 
     pub fn validate_request_id(&self, expected: &str) -> Result<(), ProtocolError> {
-        if self.request_id != expected {
-            return Err(ProtocolError::RequestIdMismatch {
-                expected: expected.to_owned(),
-                actual: self.request_id.clone(),
+        check_request_id(&self.request_id, expected)
+    }
+}
+
+fn check_request_id(actual: &str, expected: &str) -> Result<(), ProtocolError> {
+    if actual != expected {
+        return Err(ProtocolError::RequestIdMismatch {
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+// Typed wire envelopes shared by the public Frame API and the `pub(crate)`
+// typed helpers so hotpath sends/receives serialize the payload directly
+// instead of round-tripping through a serde_json::Value tree.
+#[derive(Serialize)]
+struct OutgoingFrame<'a, P> {
+    protocol_version: u32,
+    message_type: MessageType,
+    request_id: &'a str,
+    payload: &'a P,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TypedFrame<P> {
+    protocol_version: u32,
+    pub message_type: MessageType,
+    pub request_id: String,
+    pub payload: P,
+}
+
+impl<P> TypedFrame<P> {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(ProtocolError::VersionMismatch {
+                expected: PROTOCOL_VERSION,
+                actual: self.protocol_version,
             });
         }
+        if self.request_id.is_empty() {
+            return Err(ProtocolError::EmptyRequestId);
+        }
         Ok(())
+    }
+
+    pub(crate) fn validate_request_id(&self, expected: &str) -> Result<(), ProtocolError> {
+        check_request_id(&self.request_id, expected)
     }
 }
 
@@ -122,12 +165,10 @@ impl std::error::Error for ProtocolError {
     }
 }
 
-pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> Result<(), ProtocolError>
+async fn write_length_prefixed<W>(writer: &mut W, encoded: &[u8]) -> Result<(), ProtocolError>
 where
     W: AsyncWrite + Unpin,
 {
-    frame.validate()?;
-    let encoded = serde_json::to_vec(frame).map_err(ProtocolError::Json)?;
     if encoded.len() > MAX_FRAME_BYTES {
         return Err(ProtocolError::FrameTooLarge {
             length: encoded.len(),
@@ -142,14 +183,49 @@ where
         .write_all(&length.to_be_bytes())
         .await
         .map_err(ProtocolError::Io)?;
-    writer
-        .write_all(&encoded)
-        .await
-        .map_err(ProtocolError::Io)?;
+    writer.write_all(encoded).await.map_err(ProtocolError::Io)?;
     writer.flush().await.map_err(ProtocolError::Io)
 }
 
-pub async fn read_frame<R>(reader: &mut R) -> Result<Option<Frame>, ProtocolError>
+pub(crate) async fn write_typed_frame<W, P: Serialize>(
+    writer: &mut W,
+    message_type: MessageType,
+    request_id: &str,
+    payload: &P,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if request_id.is_empty() {
+        return Err(ProtocolError::EmptyRequestId);
+    }
+    let envelope = OutgoingFrame {
+        protocol_version: PROTOCOL_VERSION,
+        message_type,
+        request_id,
+        payload,
+    };
+    let encoded = serde_json::to_vec(&envelope).map_err(ProtocolError::Json)?;
+    write_length_prefixed(writer, &encoded).await
+}
+
+pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    frame.validate()?;
+    write_typed_frame(
+        writer,
+        frame.message_type,
+        &frame.request_id,
+        &frame.payload,
+    )
+    .await
+}
+
+// Shared length-prefix / truncation / size-limit reader backing both the
+// public and the typed frame reads.
+async fn read_frame_bytes<R>(reader: &mut R) -> Result<Option<Vec<u8>>, ProtocolError>
 where
     R: AsyncRead + Unpin,
 {
@@ -191,9 +267,35 @@ where
             Err(error) => return Err(ProtocolError::Io(error)),
         }
     }
-    let frame: Frame = serde_json::from_slice(&encoded).map_err(ProtocolError::Json)?;
+    Ok(Some(encoded))
+}
+
+pub(crate) async fn read_typed_frame<R, P: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<TypedFrame<P>>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(encoded) = read_frame_bytes(reader).await? else {
+        return Ok(None);
+    };
+    let frame: TypedFrame<P> = serde_json::from_slice(&encoded).map_err(ProtocolError::Json)?;
     frame.validate()?;
     Ok(Some(frame))
+}
+
+pub async fn read_frame<R>(reader: &mut R) -> Result<Option<Frame>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    Ok(read_typed_frame::<R, Value>(reader)
+        .await?
+        .map(|frame| Frame {
+            protocol_version: PROTOCOL_VERSION,
+            message_type: frame.message_type,
+            request_id: frame.request_id,
+            payload: frame.payload,
+        }))
 }
 
 #[cfg(test)]

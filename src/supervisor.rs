@@ -1,11 +1,7 @@
 //! A handler may disappear; ownership of its process and temporary files must not.
 use std::{io, process::ExitStatus, process::Stdio, sync::Arc, time::Duration};
 
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -14,28 +10,18 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-use crate::{models::RunResponse, routes::AppState};
+use crate::{models::RunResponse, process::*, routes::AppState};
 
 const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 #[cfg(unix)]
 const TERMINATION_GRACE: Duration = Duration::from_secs(3);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
-// PyInstaller's Windows bootloader cannot create its extraction directories
-// beneath a verbatim (\\?\) TEMP path returned by canonicalize(). Keep the
-// canonical path for ownership checks, but supply Win32 syntax to the child.
+// Canonical paths stay authoritative for ownership checks; children receive
+// Win32 syntax (PyInstaller constraint, see `crate::process`). This private
+// delegate keeps the existing inline tests intact.
 fn child_temp_path(path: &std::path::Path) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return std::path::PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(local) = text.strip_prefix(r"\\?\") {
-            return std::path::PathBuf::from(local);
-        }
-    }
-    path.to_owned()
+    normalize_child_temp_path(path)
 }
 
 pub struct Failure {
@@ -75,7 +61,10 @@ impl Drop for Resources {
                 }
             }
             if let Some(temp) = self.temp.take() {
-                error!(path = %temp.keep().display(), "Incomplete process cleanup; temporary directory preserved and admission closed");
+                // keep() runs unconditionally: the preserved directory is the
+                // safety net, not the (possibly disabled) log line.
+                let path = temp.keep();
+                error!(path = %path.display(), "Incomplete process cleanup; temporary directory preserved and admission closed");
             }
         }
     }
@@ -143,18 +132,6 @@ async fn collect(
     out?;
     err?;
     status
-}
-
-#[cfg(unix)]
-async fn wait_for_group(pgid: i32) -> io::Result<()> {
-    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
-    loop {
-        match killpg(Pid::from_raw(pgid), None) {
-            Err(Errno::ESRCH) => return Ok(()),
-            Err(e) => return Err(e.into()),
-            Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
 }
 
 pub(crate) async fn supervise(
@@ -226,16 +203,13 @@ async fn run(
             "Request cancelled before process start",
         ));
     }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("ytdlp-request-");
-    let temp = match &resources.state.temp_dir {
-        Some(parent) => builder.tempdir_in(parent),
-        None => builder.tempdir(),
-    }
-    .map_err(|e| {
-        resources.finished = true;
-        Failure::new("TEMP_FAILURE", e)
-    })?;
+    let temp = match create_owned_temp_dir(resources.state.temp_dir.as_deref(), "ytdlp-request-") {
+        Ok(temp) => temp,
+        Err(e) => {
+            resources.finished = true;
+            return Err(Failure::new("TEMP_FAILURE", e));
+        }
+    };
     let temp_path = temp.path().canonicalize();
     resources.temp = Some(temp);
     let temp_path = match temp_path {
@@ -254,11 +228,7 @@ async fn run(
             cmd.env(key, child_temp_path(&temp_path));
         }
     });
-    command.wrap(KillOnDrop);
-    #[cfg(unix)]
-    command.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    command.wrap(JobObject);
+    wrap_contained(&mut command);
 
     match command.spawn() {
         Ok(child) => resources.child = Some(child),
@@ -281,9 +251,7 @@ async fn run(
         .as_mut()
         .ok_or_else(|| Failure::new("SPAWN_FAILURE", "Missing child"))?;
     #[cfg(unix)]
-    let pgid = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
+    let pgid = child_pgid(child.as_mut())
         .ok_or_else(|| Failure::new("SPAWN_FAILURE", "Missing process group ID"))?;
     let mut stdout = Drain::new(child.stdout().take());
     let mut stderr = Drain::new(child.stderr().take());
@@ -310,15 +278,13 @@ async fn run(
         );
         #[cfg(unix)]
         {
-            if let Err(e) = child.signal(nix::sys::signal::Signal::SIGTERM as i32) {
-                if e.raw_os_error() != Some(nix::errno::Errno::ESRCH as i32) {
-                    warn!(
-                        request_id,
-                        backend = "cli",
-                        error = %e,
-                        "SIGTERM failed; escalating"
-                    );
-                }
+            if let Err(e) = send_sigterm_ignoring_esrch(child.as_mut()) {
+                warn!(
+                    request_id,
+                    backend = "cli",
+                    error = %e,
+                    "SIGTERM failed; escalating"
+                );
             }
             let _ = timeout(TERMINATION_GRACE, async {
                 let status = collect(child.as_mut(), &mut stdout, &mut stderr).await?;
@@ -329,16 +295,7 @@ async fn run(
         }
     }
     // Even a successful leader may leave descendants with closed stdout/stderr.
-    let kill = child.start_kill();
-    #[cfg(unix)]
-    let kill = kill.or_else(|e| {
-        if e.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
-            Ok(())
-        } else {
-            Err(e)
-        }
-    });
-    kill.map_err(|e| Failure::new("CLEANUP_FAILURE", e))?;
+    start_kill_ignoring_esrch(child.as_mut()).map_err(|e| Failure::new("CLEANUP_FAILURE", e))?;
     resources.kill_sent = true;
     let cleanup = timeout(REAP_TIMEOUT, async {
         let collected = collect(child.as_mut(), &mut stdout, &mut stderr).await;
@@ -423,8 +380,7 @@ mod path_tests {
 
 fn close_temp(resources: &mut Resources) -> Result<(), Failure> {
     if let Some(temp) = resources.temp.take() {
-        let path = temp.path().to_path_buf();
-        temp.close().map_err(|e| {
+        close_temp_dir(temp).map_err(|(path, e)| {
             Failure::new("TEMP_CLEANUP_FAILURE", format!("{}: {e}", path.display()))
         })?;
     }
@@ -571,10 +527,9 @@ mod property_tests {
         ])
     }
 
-    /// `Resources::drop` preserves the temp dir via `temp.keep()` evaluated
-    /// inside a `tracing::error!` field, which only runs when an event is
-    /// enabled. Production installs a subscriber; tests must do the same or
-    /// the keep() side effect is skipped and the directory is deleted.
+    /// Exercises the `tracing::error!` path in `Resources::drop` under a real
+    /// subscriber, matching production. `temp.keep()` itself runs
+    /// unconditionally, subscriber or not (see the dedicated NoSubscriber test).
     fn enable_error_logging() -> tracing::subscriber::DefaultGuard {
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::ERROR)
@@ -811,6 +766,37 @@ mod property_tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn resources_drop_preserves_temp_dir_without_subscriber() {
+        let state = Arc::new(AppState::new(PathBuf::from("yt-dlp-placeholder"), 1, None));
+        let owned = TempDir::new().unwrap();
+        let owned_path = owned.path().to_path_buf();
+        let runtime = runtime();
+        runtime.block_on(async {
+            let permit = Arc::clone(&state.semaphore).acquire_owned().await.unwrap();
+            let resources = Resources {
+                child: None,
+                temp: Some(owned),
+                state: Arc::clone(&state),
+                _permit: permit,
+                finished: false,
+                kill_sent: false,
+            };
+            // Force the no-subscriber case explicitly: `temp.keep()` must run
+            // even though `tracing::error!` field expressions are skipped.
+            {
+                let _no_subscriber =
+                    tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::new());
+                drop(resources);
+            }
+        });
+        assert!(
+            owned_path.exists(),
+            "Resources::drop must preserve the owned temp dir without a tracing subscriber"
+        );
+        let _ = std::fs::remove_dir_all(owned_path);
     }
 
     #[test]

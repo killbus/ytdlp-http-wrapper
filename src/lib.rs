@@ -2,6 +2,7 @@ pub mod backend;
 pub mod executor;
 pub mod models;
 pub mod online_update;
+mod process;
 pub mod resident_worker;
 pub mod resident_worker_manager;
 pub mod resident_worker_pool;

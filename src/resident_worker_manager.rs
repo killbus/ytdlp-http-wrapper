@@ -1,16 +1,15 @@
-//! Thin compatibility facade over the bounded worker pool (design.md section
-//! 2): `ResidentWorkerManager` is a pool of capacity 1. Its public API and
-//! `ResidentWorkerManagerStatus` semantics stay identical to the pre-pool
-//! manager for existing callers and tests; per-request deadline clamping stays
-//! in the executor, so this facade keeps the pre-pool (unbounded gate wait)
-//! dispatch semantics (design.md section 8).
+//! Compatibility facade over the bounded worker pool: `ResidentWorkerManager`
+//! is a pool of capacity 1. Public API and `ResidentWorkerManagerStatus`
+//! semantics are identical to the pre-pool manager; facade entry points keep
+//! the pre-pool unbounded dispatch wait (deadline clamping stays in the
+//! executor).
 
 use tokio::time::{Duration, Instant};
 
 use crate::{
     models::RunResponse,
     resident_worker::{ResidentWorkerConfig, ResidentWorkerError},
-    resident_worker_pool::ResidentWorkerPool,
+    resident_worker_pool::{ResidentWorkerPool, SlotState},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,36 +25,26 @@ pub struct ResidentWorkerManager {
 }
 
 impl ResidentWorkerManager {
-    /// Builds a manager without starting its worker. Used by the resident
-    /// backend so the spawn + handshake happen at boot (`ensure_started`),
-    /// letting a bad resident configuration fail before any request is
-    /// admitted.
+    /// Capacity-1 manager without starting its worker: the backend starts it
+    /// at boot so a bad configuration fails before any request is admitted.
     pub fn for_config(config: ResidentWorkerConfig) -> Self {
         Self::for_pool_size(config, 1)
     }
 
-    /// Builds the facade over a pool of `capacity` slots. The resident
-    /// backend uses this so `--worker-pool-size` reaches the pool
-    /// (design.md section 2/8); the public API still delegates to the pool
-    /// unchanged for existing callers and tests.
+    /// Facade over a pool of `capacity` slots.
     pub fn for_pool_size(config: ResidentWorkerConfig, capacity: usize) -> Self {
         Self {
             pool: ResidentWorkerPool::for_config(&config, capacity),
         }
     }
 
-    /// The underlying pool. The resident backend dispatches against it with
-    /// the request-start-anchored absolute deadline so queue time counts
-    /// against it (design.md section 5); the facade's own entry points keep
-    /// the pre-pool unbounded wait semantics for existing callers and tests
-    /// (section 8).
+    /// The underlying pool; the backend dispatches against it directly.
     pub fn pool(&self) -> &ResidentWorkerPool {
         &self.pool
     }
 
-    /// Starts the worker if it has not started yet. Idempotent for the happy
-    /// path; a start failure leaves the manager empty so the next request
-    /// retries the start (single-worker replacement behavior).
+    /// Idempotent start; a failure leaves the manager empty so the next
+    /// request retries the start.
     pub async fn ensure_started(&self) -> Result<(), ResidentWorkerError> {
         self.pool.start().await
     }
@@ -93,17 +82,15 @@ impl ResidentWorkerManager {
             .await
     }
 
+    /// Shutting-down wins over per-slot state, matching the pre-pool manager.
     pub async fn status(&self) -> ResidentWorkerManagerStatus {
-        // Shutting-down wins before any per-slot state, matching the pre-pool
-        // manager's status ordering (its `ShuttingDown` was checked first).
         if self.pool.is_shutting_down() {
             return ResidentWorkerManagerStatus::ShuttingDown;
         }
         match self.pool.health().slots[0].state {
-            crate::resident_worker_pool::SlotState::Busy => ResidentWorkerManagerStatus::Busy,
-            crate::resident_worker_pool::SlotState::Idle => ResidentWorkerManagerStatus::Ready,
-            crate::resident_worker_pool::SlotState::Retired => ResidentWorkerManagerStatus::Empty,
-            crate::resident_worker_pool::SlotState::Absent => ResidentWorkerManagerStatus::Empty,
+            SlotState::Busy => ResidentWorkerManagerStatus::Busy,
+            SlotState::Idle => ResidentWorkerManagerStatus::Ready,
+            SlotState::Retired | SlotState::Absent => ResidentWorkerManagerStatus::Empty,
         }
     }
 
@@ -111,9 +98,7 @@ impl ResidentWorkerManager {
         self.pool.shutdown().await
     }
 
-    /// Test-only: a bounded, absolute-deadline dispatch against the underlying
-    /// pool. Production dispatch goes through the backend, which owns the
-    /// deadline anchor.
+    /// Test-only bounded, absolute-deadline dispatch against the pool.
     #[doc(hidden)]
     pub async fn dispatch_for_test(
         &self,

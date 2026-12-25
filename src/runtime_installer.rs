@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,6 +66,10 @@ impl RuntimeErrorCode {
             Self::PublishFailure => "RUNTIME_PUBLISH_FAILURE",
             Self::StagingFailure => "RUNTIME_STAGING_FAILURE",
         }
+    }
+
+    fn err(self, message: impl fmt::Display) -> RuntimeInstallError {
+        RuntimeInstallError::new(self, message)
     }
 }
 
@@ -193,10 +197,8 @@ impl RuntimePlan {
             .iter()
             .find(|artifact| artifact.kind == kind)
             .ok_or_else(|| {
-                RuntimeInstallError::new(
-                    RuntimeErrorCode::ResolveFailure,
-                    format!("resolved runtime is missing {:?}", kind),
-                )
+                RuntimeErrorCode::ResolveFailure
+                    .err(format!("resolved runtime is missing {:?}", kind))
             })
     }
 }
@@ -205,10 +207,8 @@ pub async fn ensure_runtime(config: RuntimeConfig) -> Result<RuntimePaths> {
     let task = tokio::task::spawn_blocking(move || install_with_retry(config));
     match task.await {
         Ok(result) => result,
-        Err(error) => Err(RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("runtime installation task failed: {error}"),
-        )),
+        Err(error) => Err(RuntimeErrorCode::StagingFailure
+            .err(format!("runtime installation task failed: {error}"))),
     }
 }
 
@@ -234,10 +234,8 @@ fn install_with_retry(config: RuntimeConfig) -> Result<RuntimePaths> {
     }
     match last_error {
         Some(error) => Err(error),
-        None => Err(RuntimeInstallError::new(
-            RuntimeErrorCode::DownloadFailure,
-            "runtime installation failed without a captured error",
-        )),
+        None => Err(RuntimeErrorCode::DownloadFailure
+            .err("runtime installation failed without a captured error")),
     }
 }
 
@@ -275,21 +273,13 @@ fn install_candidate(
     plan.uv_path = config.uv_path.clone();
     let mut preferred_python = None;
     if let Some(recorded) = recorded.as_ref() {
-        match probe_environment(&root, &destination, &recorded.yt_dlp_version) {
-            Ok(observed) => {
-                if observed == recorded.environment
-                    && recorded.python_request == plan.python_request
-                {
-                    preferred_python = observed["base_executable"].as_str().map(PathBuf::from);
-                }
-            }
-            Err(error) if !error.cleanup_safe => return Err(error),
-            Err(_) => (),
+        if recorded.python_request == plan.python_request {
+            preferred_python = preferred_base_python(&root, recorded);
         }
         if request_identity(&plan) == request_identity(recorded) {
             plan.environment = recorded.environment.clone();
             let runtime_id = derive_runtime_id(&plan, &worker_hash)?;
-            match validate_runtime(&root, &destination, &plan, &runtime_id, &worker_hash) {
+            match validate_runtime(&root, &destination, &plan, &runtime_id, &worker_hash, None) {
                 Ok(paths) => {
                     tracing::info!(runtime_id = %runtime_id, "runtime_reused");
                     return Ok(paths);
@@ -308,25 +298,27 @@ fn install_candidate(
         prepare_environment(&root, &staging.path, &plan, preferred_python.as_deref())?;
         plan.environment = probe_environment(&root, &staging.path, &plan.yt_dlp_version)?;
         let runtime_id = derive_runtime_id(&plan, &worker_hash)?;
-        write_manifest(&staging.path, &plan, &runtime_id, &worker_hash)?;
         let persisted_from = previous.as_ref().and_then(|manifest| {
             (manifest["plan"]["yt_dlp_version"].as_str() == Some(&config.yt_dlp_version))
                 .then(|| manifest["online_update_from"].as_str())
                 .flatten()
         });
-        if let Some(version) = online_from.or(persisted_from) {
-            let path = staging.path.join(MANIFEST_NAME);
-            let mut manifest = read_manifest(&staging.path)?;
-            manifest["online_update_from"] = json!(version);
-            let mut file =
-                File::create(&path).map_err(|e| publish_error("update-manifest", "old", e))?;
-            serde_json::to_writer_pretty(&mut file, &manifest)
-                .map_err(|e| publish_error("update-manifest", "old", e))?;
-            file.sync_all()
-                .map_err(|e| publish_error("update-manifest", "old", e))?;
-        }
+        write_manifest(
+            &staging.path,
+            &plan,
+            &runtime_id,
+            &worker_hash,
+            online_from.or(persisted_from),
+        )?;
         sync_directory(&staging.path, "candidate-sync", "old-or-absent")?;
-        validate_runtime(&root, &staging.path, &plan, &runtime_id, &worker_hash)?;
+        validate_runtime(
+            &root,
+            &staging.path,
+            &plan,
+            &runtime_id,
+            &worker_hash,
+            Some(&plan.environment),
+        )?;
         if online_from.is_some() {
             // Only the HTTP update coordinator may enter this path, after all
             // consumers have stopped. Keep the old tree until worker startup.
@@ -395,7 +387,7 @@ pub fn persisted_config(mut config: RuntimeConfig) -> RuntimeConfig {
     config
 }
 
-fn stable_version(value: &str) -> Result<(u32, u32, u32)> {
+pub(crate) fn stable_version(value: &str) -> Result<(u32, u32, u32)> {
     let parts: Vec<_> = value.split('.').map(str::parse::<u32>).collect();
     match parts.as_slice() {
         [Ok(year), Ok(month), Ok(day)]
@@ -403,11 +395,15 @@ fn stable_version(value: &str) -> Result<(u32, u32, u32)> {
         {
             Ok((*year, *month, *day))
         }
-        _ => Err(RuntimeInstallError::new(
-            RuntimeErrorCode::ResolveFailure,
-            "invalid stable yt-dlp version",
-        )),
+        _ => Err(RuntimeErrorCode::ResolveFailure.err("invalid stable yt-dlp version")),
     }
+}
+
+/// Fetches the latest stable yt-dlp version triple from PyPI.
+fn fetch_latest_pypi_version() -> Result<(u32, u32, u32)> {
+    let metadata = curl_to_memory("https://pypi.org/pypi/yt-dlp/json", 4 * 1024 * 1024)?;
+    let metadata = parse_json(&metadata, "PyPI yt-dlp metadata")?;
+    stable_version(required_string(&metadata["info"], "version")?)
 }
 
 /// Runs only in the installer subprocess; no active worker may use runtime/.
@@ -415,17 +411,13 @@ pub async fn prepare_online_update(config: RuntimeConfig) -> Result<OnlineUpdate
     tokio::task::spawn_blocking(move || {
         validate_config(&config)?;
         if config.plan_path.is_some() {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                "online updates require official sources; remove RUNTIME_PLAN first",
-            ));
+            return Err(RuntimeErrorCode::ConfigInvalid
+                .err("online updates require official sources; remove RUNTIME_PLAN first"));
         }
         let root = install_root(&config.libs_dir)?;
         let previous = read_manifest(&root.join("runtime"))?;
         let previous_version = required_string(&previous["plan"], "yt_dlp_version")?.to_owned();
-        let metadata = curl_to_memory("https://pypi.org/pypi/yt-dlp/json", 4 * 1024 * 1024)?;
-        let metadata = parse_json(&metadata, "PyPI yt-dlp metadata")?;
-        let latest = stable_version(required_string(&metadata["info"], "version")?)?;
+        let latest = fetch_latest_pypi_version()?;
         let current = stable_version(&previous_version)?;
         let version = if latest > current {
             format!("{:04}.{:02}.{:02}", latest.0, latest.1, latest.2)
@@ -445,7 +437,42 @@ pub async fn prepare_online_update(config: RuntimeConfig) -> Result<OnlineUpdate
         })
     })
     .await
-    .map_err(|e| RuntimeInstallError::new(RuntimeErrorCode::StagingFailure, e))?
+    .map_err(|e| RuntimeErrorCode::StagingFailure.err(e))?
+}
+
+/// Offline-comparable summary of the installed runtime against PyPI's latest
+/// stable yt-dlp release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineUpdateCheck {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+}
+
+fn check_online_update_blocking(config: &RuntimeConfig) -> Result<OnlineUpdateCheck> {
+    validate_config(config)?;
+    if config.plan_path.is_some() {
+        return Err(RuntimeErrorCode::ConfigInvalid
+            .err("online update checks require official sources; remove RUNTIME_PLAN first"));
+    }
+    let root = install_root(&config.libs_dir)?;
+    let manifest = read_manifest(&root.join("runtime"))?;
+    let current_version = required_string(&manifest["plan"], "yt_dlp_version")?.to_owned();
+    let latest = fetch_latest_pypi_version()?;
+    let update_available = latest > stable_version(&current_version)?;
+    Ok(OnlineUpdateCheck {
+        current_version,
+        latest_version: format!("{:04}.{:02}.{:02}", latest.0, latest.1, latest.2),
+        update_available,
+    })
+}
+
+/// Reports whether a newer stable yt-dlp release exists on PyPI without
+/// touching the installed runtime.
+pub async fn check_online_update(config: RuntimeConfig) -> Result<OnlineUpdateCheck> {
+    tokio::task::spawn_blocking(move || check_online_update_blocking(&config))
+        .await
+        .map_err(|e| RuntimeErrorCode::StagingFailure.err(e))?
 }
 
 /// Roll back an unacknowledged update, including one interrupted by service death.
@@ -513,36 +540,24 @@ fn unique_retired_path(root: &Path) -> PathBuf {
 
 fn validate_config(config: &RuntimeConfig) -> Result<()> {
     if config.yt_dlp_version.trim().is_empty() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "runtime yt-dlp version must not be empty",
-        ));
+        return Err(RuntimeErrorCode::ConfigInvalid.err("runtime yt-dlp version must not be empty"));
     }
     if config.python_release_tag.is_some() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "--runtime-python-release / RUNTIME_PYTHON_RELEASE is no longer supported; remove it and use --runtime-python (a uv Python request), not a PBS release tag",
-        ));
+        return Err(RuntimeErrorCode::ConfigInvalid.err("--runtime-python-release / RUNTIME_PYTHON_RELEASE is no longer supported; remove it and use --runtime-python (a uv Python request), not a PBS release tag"));
     }
     if config
         .python_request
         .as_ref()
         .is_some_and(|value| value.trim().is_empty())
     {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "runtime Python request must not be empty",
-        ));
+        return Err(RuntimeErrorCode::ConfigInvalid.err("runtime Python request must not be empty"));
     }
     if let Some(worker_version) = config.worker_yt_dlp_version.as_deref() {
         if worker_version != config.yt_dlp_version {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::VersionMismatch,
-                format!(
-                    "worker yt-dlp version {} does not match runtime version {}",
-                    worker_version, config.yt_dlp_version
-                ),
-            ));
+            return Err(RuntimeErrorCode::VersionMismatch.err(format!(
+                "worker yt-dlp version {} does not match runtime version {}",
+                worker_version, config.yt_dlp_version
+            )));
         }
     }
     Ok(())
@@ -557,28 +572,19 @@ fn resolve_plan(config: &RuntimeConfig) -> Result<RuntimePlan> {
 
 fn resolve_plan_file(path: &Path, config: &RuntimeConfig) -> Result<RuntimePlan> {
     let value: JsonValue = serde_json::from_slice(&fs::read(path).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            format!("read plan {}: {error}", path.display()),
-        )
+        RuntimeErrorCode::ConfigInvalid.err(format!("read plan {}: {error}", path.display()))
     })?)
-    .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::ConfigInvalid, error))?;
+    .map_err(|error| RuntimeErrorCode::ConfigInvalid.err(error))?;
     if value["schema_version"] != MANIFEST_SCHEMA_VERSION || value.get("python").is_some() {
-        return Err(RuntimeInstallError::new(RuntimeErrorCode::ConfigInvalid,
-            "runtime plan must use schema_version 2 without legacy python/PBS fields; retain the binary pin, optionally pin a wheel, and use --runtime-python plus uv-managed Python (or an externally provisioned interpreter)"));
+        return Err(RuntimeErrorCode::ConfigInvalid.err("runtime plan must use schema_version 2 without legacy python/PBS fields; retain the binary pin, optionally pin a wheel, and use --runtime-python plus uv-managed Python (or an externally provisioned interpreter)"));
     }
     if required_string(&value, "yt_dlp")? != config.yt_dlp_version {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "runtime plan yt_dlp does not match configured version",
-        ));
+        return Err(RuntimeErrorCode::ConfigInvalid
+            .err("runtime plan yt_dlp does not match configured version"));
     }
-    let entries = value["artifacts"].as_array().ok_or_else(|| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "plan requires artifacts array",
-        )
-    })?;
+    let entries = value["artifacts"]
+        .as_array()
+        .ok_or_else(|| RuntimeErrorCode::ConfigInvalid.err("plan requires artifacts array"))?;
     let mut artifacts = Vec::new();
     for entry in entries {
         let name = required_string(entry, "name")?;
@@ -587,27 +593,21 @@ fn resolve_plan_file(path: &Path, config: &RuntimeConfig) -> Result<RuntimePlan>
         } else if name == format!("yt_dlp-{}-py3-none-any.whl", config.yt_dlp_version) {
             ArtifactKind::Wheel
         } else {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                format!("unsupported plan artifact {name}; PBS archives are no longer accepted"),
-            ));
+            return Err(RuntimeErrorCode::ConfigInvalid.err(format!(
+                "unsupported plan artifact {name}; PBS archives are no longer accepted"
+            )));
         };
         let url = required_string(entry, "url")?;
         let sha256 = required_string(entry, "sha256")?;
         if !is_sha256_hex(sha256) || !(url.starts_with("https://") || url.starts_with("file://")) {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                "artifact requires SHA-256 and https:// or file:// URL",
-            ));
+            return Err(RuntimeErrorCode::ConfigInvalid
+                .err("artifact requires SHA-256 and https:// or file:// URL"));
         }
         if artifacts
             .iter()
             .any(|artifact: &ResolvedArtifact| artifact.kind == kind)
         {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                "duplicate plan artifact kind",
-            ));
+            return Err(RuntimeErrorCode::ConfigInvalid.err("duplicate plan artifact kind"));
         }
         artifacts.push(ResolvedArtifact {
             name: name.into(),
@@ -634,9 +634,9 @@ fn resolve_plan_file(path: &Path, config: &RuntimeConfig) -> Result<RuntimePlan>
     plan.offline = value
         .get("offline")
         .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                RuntimeInstallError::new(RuntimeErrorCode::ConfigInvalid, "offline must be boolean")
-            })
+            value
+                .as_bool()
+                .ok_or_else(|| RuntimeErrorCode::ConfigInvalid.err("offline must be boolean"))
         })
         .transpose()?
         .unwrap_or(false);
@@ -646,10 +646,8 @@ fn resolve_plan_file(path: &Path, config: &RuntimeConfig) -> Result<RuntimePlan>
         .transpose()?;
     if let Some(wheelhouse) = &plan.wheelhouse {
         if !wheelhouse.is_absolute() {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                "wheelhouse must be an absolute directory path",
-            ));
+            return Err(RuntimeErrorCode::ConfigInvalid
+                .err("wheelhouse must be an absolute directory path"));
         }
     }
     Ok(plan)
@@ -668,12 +666,8 @@ fn new_plan(config: &RuntimeConfig, artifacts: Vec<ResolvedArtifact>) -> Runtime
 }
 
 fn resolve_live_plan(config: &RuntimeConfig) -> Result<RuntimePlan> {
-    let binary_name = binary_asset_name().ok_or_else(|| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ConfigInvalid,
-            "unsupported yt-dlp binary platform",
-        )
-    })?;
+    let binary_name = binary_asset_name()
+        .ok_or_else(|| RuntimeErrorCode::ConfigInvalid.err("unsupported yt-dlp binary platform"))?;
     // The version and platform asset are already known; avoid the anonymous API quota.
     let release_url = format!(
         "https://github.com/yt-dlp/yt-dlp/releases/download/{}",
@@ -701,10 +695,7 @@ fn resolve_live_plan(config: &RuntimeConfig) -> Result<RuntimePlan> {
 
 fn parse_sums_sha256(body: &[u8], asset_name: &str) -> Result<String> {
     let text = std::str::from_utf8(body).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ResolveFailure,
-            format!("SHA2-256SUMS is not UTF-8: {error}"),
-        )
+        RuntimeErrorCode::ResolveFailure.err(format!("SHA2-256SUMS is not UTF-8: {error}"))
     })?;
     let mut digest = None;
     for line in text.lines() {
@@ -719,18 +710,15 @@ fn parse_sums_sha256(body: &[u8], asset_name: &str) -> Result<String> {
             continue;
         }
         if !is_sha256_hex(hash) || parts.next().is_some() || digest.is_some() {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::ResolveFailure,
-                format!("SHA2-256SUMS has an invalid or ambiguous entry for {asset_name}"),
-            ));
+            return Err(RuntimeErrorCode::ResolveFailure.err(format!(
+                "SHA2-256SUMS has an invalid or ambiguous entry for {asset_name}"
+            )));
         }
         digest = Some(hash.to_ascii_lowercase());
     }
     digest.ok_or_else(|| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ResolveFailure,
-            format!("SHA2-256SUMS has no usable entry for {asset_name}"),
-        )
+        RuntimeErrorCode::ResolveFailure
+            .err(format!("SHA2-256SUMS has no usable entry for {asset_name}"))
     })
 }
 
@@ -753,7 +741,7 @@ fn derive_runtime_id(plan: &RuntimePlan, worker_hash: &str) -> Result<String> {
         "worker_script_sha256": worker_hash,
     });
     let bytes = serde_json::to_vec(&identity)
-        .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::ConfigInvalid, error))?;
+        .map_err(|error| RuntimeErrorCode::ConfigInvalid.err(error))?;
     Ok(format!(
         "yt-dlp-{}-uv-{}",
         plan.yt_dlp_version,
@@ -781,6 +769,7 @@ fn validate_runtime(
     plan: &RuntimePlan,
     runtime_id: &str,
     worker_hash: &str,
+    pre_probed: Option<&JsonValue>,
 ) -> Result<RuntimePaths> {
     let manifest = read_manifest(directory)?;
     verify_manifest(&manifest, plan, runtime_id, worker_hash)?;
@@ -797,41 +786,31 @@ fn validate_runtime(
     )?;
     let mut paths = runtime_paths(directory, runtime_id, binary_name);
     verify_required_paths(directory, &paths)?;
-    let observed =
-        probe_environment(root, directory, &plan.yt_dlp_version).map_err(|mut error| {
+    let observed = match pre_probed {
+        Some(observed) => observed.clone(),
+        None => probe_environment(root, directory, &plan.yt_dlp_version).map_err(|mut error| {
             if error.cleanup_safe {
                 error.code = RuntimeErrorCode::IntegrityFailure;
             }
             error
-        })?;
+        })?,
+    };
     if observed != plan.environment {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "installed interpreter/distribution identity changed",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("installed interpreter/distribution identity changed"));
     }
     paths.python_path_entries = observed["site_packages"]
         .as_array()
-        .ok_or_else(|| {
-            RuntimeInstallError::new(
-                RuntimeErrorCode::IntegrityFailure,
-                "probe omitted venv package paths",
-            )
-        })?
+        .ok_or_else(|| RuntimeErrorCode::IntegrityFailure.err("probe omitted venv package paths"))?
         .iter()
         .map(|entry| {
             let relative = entry.as_str().ok_or_else(|| {
-                RuntimeInstallError::new(
-                    RuntimeErrorCode::IntegrityFailure,
-                    "invalid venv package path",
-                )
+                RuntimeErrorCode::IntegrityFailure.err("invalid venv package path")
             })?;
             let path = directory.join(relative);
             if !path.starts_with(directory.join("python")) || !path.is_dir() {
-                return Err(RuntimeInstallError::new(
-                    RuntimeErrorCode::IntegrityFailure,
-                    "venv package path escapes installation",
-                ));
+                return Err(RuntimeErrorCode::IntegrityFailure
+                    .err("venv package path escapes installation"));
             }
             Ok(path)
         })
@@ -846,20 +825,15 @@ fn verify_required_paths(directory: &Path, paths: &RuntimePaths) -> Result<()> {
         &directory.join("python/pyvenv.cfg"),
     ] {
         let resolved = fs::canonicalize(path)
-            .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::IntegrityFailure, error))?;
+            .map_err(|error| RuntimeErrorCode::IntegrityFailure.err(error))?;
         if !resolved.starts_with(directory) || !resolved.is_file() {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::IntegrityFailure,
-                "required runtime file missing or escapes installation",
-            ));
+            return Err(RuntimeErrorCode::IntegrityFailure
+                .err("required runtime file missing or escapes installation"));
         }
     }
     // The venv interpreter may link to a stable uv base outside runtime/.
     if !paths.python_path.is_file() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "venv interpreter is missing",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure.err("venv interpreter is missing"));
     }
     Ok(())
 }
@@ -867,19 +841,16 @@ fn verify_required_paths(directory: &Path, paths: &RuntimePaths) -> Result<()> {
 fn read_manifest(directory: &Path) -> Result<JsonValue> {
     let path = directory.join(MANIFEST_NAME);
     let text = fs::read_to_string(&path).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            format!(
-                "failed to read runtime manifest {}: {error}",
-                path.display()
-            ),
-        )
+        RuntimeErrorCode::IntegrityFailure.err(format!(
+            "failed to read runtime manifest {}: {error}",
+            path.display()
+        ))
     })?;
     serde_json::from_str(&text).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            format!("invalid runtime manifest {}: {error}", path.display()),
-        )
+        RuntimeErrorCode::IntegrityFailure.err(format!(
+            "invalid runtime manifest {}: {error}",
+            path.display()
+        ))
     })
 }
 
@@ -890,61 +861,47 @@ fn verify_manifest(
     worker_hash: &str,
 ) -> Result<()> {
     if manifest.get("schema_version").and_then(JsonValue::as_i64) != Some(MANIFEST_SCHEMA_VERSION) {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest schema_version is not 2",
-        ));
+        return Err(
+            RuntimeErrorCode::IntegrityFailure.err("runtime manifest schema_version is not 2")
+        );
     }
     if manifest.get("runtime_id").and_then(JsonValue::as_str) != Some(runtime_id) {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest runtime_id does not match the requested identity",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("runtime manifest runtime_id does not match the requested identity"));
     }
     let expected_platform = json!({
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
     });
     if manifest.get("platform") != Some(&expected_platform) {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest platform does not match this host",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("runtime manifest platform does not match this host"));
     }
     let recorded: RuntimePlan = serde_json::from_value(manifest["plan"].clone())
-        .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::IntegrityFailure, error))?;
+        .map_err(|error| RuntimeErrorCode::IntegrityFailure.err(error))?;
     if request_identity(&recorded) != request_identity(plan)
         || recorded.environment != plan.environment
     {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest plan does not match requested runtime",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("runtime manifest plan does not match requested runtime"));
     }
     if manifest
         .get("worker_script_sha256")
         .and_then(JsonValue::as_str)
         != Some(worker_hash)
     {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest worker script hash does not match this build",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("runtime manifest worker script hash does not match this build"));
     }
     let artifacts = manifest
         .get("artifacts")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| {
-            RuntimeInstallError::new(
-                RuntimeErrorCode::IntegrityFailure,
-                "runtime manifest has no artifacts array",
-            )
+            RuntimeErrorCode::IntegrityFailure.err("runtime manifest has no artifacts array")
         })?;
     if artifacts.len() != plan.artifacts.len() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            "runtime manifest artifact count does not match the requested runtime",
-        ));
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err("runtime manifest artifact count does not match the requested runtime"));
     }
     for artifact in &plan.artifacts {
         let entry = artifacts
@@ -953,17 +910,17 @@ fn verify_manifest(
                 entry.get("name").and_then(JsonValue::as_str) == Some(artifact.name.as_str())
             })
             .ok_or_else(|| {
-                RuntimeInstallError::new(
-                    RuntimeErrorCode::IntegrityFailure,
-                    format!("runtime manifest has no artifact {}", artifact.name),
-                )
+                RuntimeErrorCode::IntegrityFailure.err(format!(
+                    "runtime manifest has no artifact {}",
+                    artifact.name
+                ))
             })?;
         let expected = artifact_identity_json(artifact);
         if !artifact_entry_matches(entry, &expected) {
-            return Err(RuntimeInstallError::new(
-                RuntimeErrorCode::IntegrityFailure,
-                format!("runtime manifest artifact {} does not match", artifact.name),
-            ));
+            return Err(RuntimeErrorCode::IntegrityFailure.err(format!(
+                "runtime manifest artifact {} does not match",
+                artifact.name
+            )));
         }
     }
     Ok(())
@@ -1047,10 +1004,7 @@ fn same_filesystem(metadata: &fs::Metadata, parent: &Path) -> std::io::Result<bo
 }
 
 fn publish_error(phase: &str, state: &str, detail: impl fmt::Display) -> RuntimeInstallError {
-    RuntimeInstallError::new(
-        RuntimeErrorCode::PublishFailure,
-        format!("phase={phase} runtime_state={state}: {detail}"),
-    )
+    RuntimeErrorCode::PublishFailure.err(format!("phase={phase} runtime_state={state}: {detail}"))
 }
 
 fn install_root(path: &Path) -> Result<PathBuf> {
@@ -1147,9 +1101,7 @@ impl OwnedStaging {
                 published: false,
             })
         })();
-        result.map_err(|error: RuntimeInstallError| {
-            RuntimeInstallError::new(RuntimeErrorCode::StagingFailure, error)
-        })
+        result.map_err(|error: RuntimeInstallError| RuntimeErrorCode::StagingFailure.err(error))
     }
 
     fn recheck(&self) -> Result<()> {
@@ -1183,10 +1135,9 @@ impl OwnedStaging {
         }
         self.recheck()?;
         #[cfg(test)]
-        tests::io_fault("cleanup")
-            .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::StagingFailure, error))?;
+        tests::io_fault("cleanup").map_err(|error| RuntimeErrorCode::StagingFailure.err(error))?;
         remove_tree_entry(&self.path, &self.root.join("staging"))
-            .map_err(|error| RuntimeInstallError::new(RuntimeErrorCode::StagingFailure, error))
+            .map_err(|error| RuntimeErrorCode::StagingFailure.err(error))
     }
 
     fn cleanup_error(
@@ -1194,13 +1145,10 @@ impl OwnedStaging {
         primary: &RuntimeInstallError,
         detail: impl fmt::Display,
     ) -> RuntimeInstallError {
-        let error = RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!(
-                "phase=cleanup path={} primary=[{primary}]: {detail}",
-                self.path.display()
-            ),
-        );
+        let error = RuntimeErrorCode::StagingFailure.err(format!(
+            "phase=cleanup path={} primary=[{primary}]: {detail}",
+            self.path.display()
+        ));
         tracing::error!(error = %error, "runtime staging cleanup failed");
         error
     }
@@ -1234,15 +1182,18 @@ fn remove_tree_entry(path: &Path, parent: &Path) -> std::io::Result<()> {
     }
 }
 
-fn prepare_staging(staging: &Path, plan: &RuntimePlan, worker_script: &[u8]) -> Result<()> {
-    let artifacts_dir = staging.join(ARTIFACTS_DIR);
-    fs::create_dir_all(&artifacts_dir).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("failed to create artifacts staging directory: {error}"),
-        )
+fn create_staging_subdir(staging: &Path, name: &str) -> Result<PathBuf> {
+    let dir = staging.join(name);
+    fs::create_dir_all(&dir).map_err(|error| {
+        RuntimeErrorCode::StagingFailure.err(format!(
+            "failed to create {name} staging directory: {error}"
+        ))
     })?;
+    Ok(dir)
+}
 
+fn prepare_staging(staging: &Path, plan: &RuntimePlan, worker_script: &[u8]) -> Result<()> {
+    let artifacts_dir = create_staging_subdir(staging, ARTIFACTS_DIR)?;
     for artifact in &plan.artifacts {
         let destination = artifacts_dir.join(&artifact.name);
         fetch_to_file(artifact, &destination)?;
@@ -1250,36 +1201,18 @@ fn prepare_staging(staging: &Path, plan: &RuntimePlan, worker_script: &[u8]) -> 
     }
 
     let binary = plan.artifact(ArtifactKind::Binary)?;
-    let binary_name = installed_binary_name();
-    let bin_dir = staging.join("bin");
-    fs::create_dir_all(&bin_dir).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("failed to create bin staging directory: {error}"),
-        )
-    })?;
-    let binary_path = bin_dir.join(binary_name);
-    fs::copy(artifacts_dir.join(&binary.name), &binary_path).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ExtractFailure,
-            format!("failed to install yt-dlp binary: {error}"),
-        )
-    })?;
-    verify_file(&binary_path, &binary.sha256)?;
+    let bin_dir = create_staging_subdir(staging, "bin")?;
+    let binary_path = bin_dir.join(installed_binary_name());
+    copy_and_verify(
+        &artifacts_dir.join(&binary.name),
+        &binary_path,
+        &binary.sha256,
+    )?;
 
-    let worker_dir = staging.join("worker");
-    fs::create_dir_all(&worker_dir).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("failed to create worker staging directory: {error}"),
-        )
-    })?;
+    let worker_dir = create_staging_subdir(staging, "worker")?;
     let worker_path = worker_dir.join(WORKER_SCRIPT_NAME);
     fs::write(&worker_path, worker_script).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("failed to copy worker script: {error}"),
-        )
+        RuntimeErrorCode::StagingFailure.err(format!("failed to copy worker script: {error}"))
     })?;
     verify_file(&worker_path, &sha256_hex(worker_script))?;
 
@@ -1323,8 +1256,7 @@ fn run_uv(command: Command) -> Result<()> {
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         let diagnostic: String = diagnostic.chars().take(8192).collect();
-        return Err(RuntimeInstallError::new(RuntimeErrorCode::EnvironmentFailure,
-            format!("uv failed with exit status {:?}: {diagnostic}; check the explicit yt-dlp pin, offline inputs and --runtime-python compatibility. uv does not search alternative Python versions to satisfy package requirements; no automatic fallback was attempted", output.status.code())));
+        return Err(RuntimeErrorCode::EnvironmentFailure.err(format!("uv failed with exit status {:?}: {diagnostic}; check the explicit yt-dlp pin, offline inputs and --runtime-python compatibility. uv does not search alternative Python versions to satisfy package requirements; no automatic fallback was attempted", output.status.code())));
     }
     Ok(())
 }
@@ -1338,9 +1270,7 @@ fn prepare_environment(
     for name in ["uv-python", "uv-cache"] {
         let path = root.join(name);
         if inspect_directory(&path, root)?.is_none() {
-            fs::create_dir(&path).map_err(|error| {
-                RuntimeInstallError::new(RuntimeErrorCode::StagingFailure, error)
-            })?;
+            fs::create_dir(&path).map_err(|error| RuntimeErrorCode::StagingFailure.err(error))?;
         }
         inspect_directory(&path, root)?;
     }
@@ -1384,6 +1314,28 @@ fn prepare_environment(
     run_uv(check)
 }
 
+/// Pure-Rust mirror of `worker/probe_environment.py:30-35`: the recorded base
+/// interpreter and prefix must exist and canonicalize strictly outside the
+/// replaceable `runtime/` and `staging/` trees. Zero Python subprocess spawn.
+fn preferred_base_python(root: &Path, recorded: &RuntimePlan) -> Option<PathBuf> {
+    let base_executable = recorded.environment["base_executable"].as_str()?;
+    let base_prefix = recorded.environment["base_prefix"].as_str()?;
+    let executable = PathBuf::from(base_executable);
+    if !executable.is_file() {
+        return None;
+    }
+    let forbidden = [root.join("runtime"), root.join("staging")];
+    let executable_path = fs::canonicalize(&executable).ok()?;
+    let prefix_path = fs::canonicalize(base_prefix).ok()?;
+    if forbidden
+        .iter()
+        .any(|tree| executable_path.starts_with(tree) || prefix_path.starts_with(tree))
+    {
+        return None;
+    }
+    Some(executable)
+}
+
 fn probe_environment(root: &Path, directory: &Path, version: &str) -> Result<JsonValue> {
     let python = runtime_paths(directory, "", installed_binary_name()).python_path;
     let mut command = Command::new(python);
@@ -1398,13 +1350,10 @@ fn probe_environment(root: &Path, directory: &Path, version: &str) -> Result<Jso
         RuntimeErrorCode::EnvironmentFailure,
     )?;
     if !output.status.success() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::EnvironmentFailure,
-            format!(
-                "Python environment probe failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        ));
+        return Err(RuntimeErrorCode::EnvironmentFailure.err(format!(
+            "Python environment probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
     let value = parse_json(&output.stdout, "Python environment probe")?;
     for key in [
@@ -1419,10 +1368,9 @@ fn probe_environment(root: &Path, directory: &Path, version: &str) -> Result<Jso
         required_string(&value, key)?;
     }
     if !value["packages"].is_array() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::EnvironmentFailure,
-            "probe omitted installed distributions",
-        ));
+        return Err(
+            RuntimeErrorCode::EnvironmentFailure.err("probe omitted installed distributions")
+        );
     }
     Ok(value)
 }
@@ -1432,10 +1380,10 @@ fn fetch_to_file(artifact: &ResolvedArtifact, destination: &Path) -> Result<()> 
     match source {
         Source::Local(path) => {
             fs::copy(&path, destination).map_err(|error| {
-                RuntimeInstallError::new(
-                    RuntimeErrorCode::DownloadFailure,
-                    format!("failed to copy artifact {}: {error}", artifact.name),
-                )
+                RuntimeErrorCode::DownloadFailure.err(format!(
+                    "failed to copy artifact {}: {error}",
+                    artifact.name
+                ))
             })?;
         }
         Source::Url(url) => {
@@ -1446,16 +1394,14 @@ fn fetch_to_file(artifact: &ResolvedArtifact, destination: &Path) -> Result<()> 
         }
     }
     let metadata = fs::metadata(destination).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::DownloadFailure,
-            format!("failed to stat artifact {}: {error}", artifact.name),
-        )
+        RuntimeErrorCode::DownloadFailure.err(format!(
+            "failed to stat artifact {}: {error}",
+            artifact.name
+        ))
     })?;
     if metadata.len() > DEFAULT_MAX_ARTIFACT_BYTES {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::DownloadFailure,
-            format!("artifact {} exceeds the size limit", artifact.name),
-        ));
+        return Err(RuntimeErrorCode::DownloadFailure
+            .err(format!("artifact {} exceeds the size limit", artifact.name)));
     }
     Ok(())
 }
@@ -1558,10 +1504,9 @@ fn curl_to_memory(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
         return Err(error);
     }
     if output.stdout.len() as u64 > max_bytes {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::DownloadFailure,
-            format!("source={basename}: metadata exceeds size limit {max_bytes}"),
-        ));
+        return Err(RuntimeErrorCode::DownloadFailure.err(format!(
+            "source={basename}: metadata exceeds size limit {max_bytes}"
+        )));
     }
     Ok(output.stdout)
 }
@@ -1585,14 +1530,11 @@ fn command_failure(
     status: std::process::ExitStatus,
     code: RuntimeErrorCode,
 ) -> RuntimeInstallError {
-    RuntimeInstallError::new(
-        code,
-        format!(
-            "tool={} failed with exit status {:?}",
-            program.trim_end_matches(".exe"),
-            status.code()
-        ),
-    )
+    code.err(format!(
+        "tool={} failed with exit status {:?}",
+        program.trim_end_matches(".exe"),
+        status.code()
+    ))
 }
 
 fn command_output(
@@ -1621,13 +1563,10 @@ fn command_output(
             } else {
                 failure_code
             };
-            RuntimeInstallError::new(
-                code,
-                format!(
-                    "tool={} failed to spawn: {error}",
-                    program.trim_end_matches(".exe")
-                ),
-            )
+            code.err(format!(
+                "tool={} failed to spawn: {error}",
+                program.trim_end_matches(".exe")
+            ))
         })?;
     // All successful collections await the child and its output reader. If
     // collection fails, liveness is uncertain: preserve staging, never retry.
@@ -1635,10 +1574,9 @@ fn command_output(
     #[cfg(test)]
     let output = output.and_then(|output| tests::io_fault("child-wait").map(|()| output));
     let output = output.map_err(|error| {
-        let mut error = RuntimeInstallError::new(
-            RuntimeErrorCode::StagingFailure,
-            format!("failed to await {program}; quiescence unknown: {error}"),
-        );
+        let mut error = RuntimeErrorCode::StagingFailure.err(format!(
+            "failed to await {program}; quiescence unknown: {error}"
+        ));
         error.cleanup_safe = false;
         error
     })?;
@@ -1647,10 +1585,8 @@ fn command_output(
 
 fn parse_json(bytes: &[u8], source: &'static str) -> Result<JsonValue> {
     serde_json::from_slice(bytes).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::ResolveFailure,
-            format!("invalid JSON response from {source}: {error}"),
-        )
+        RuntimeErrorCode::ResolveFailure
+            .err(format!("invalid JSON response from {source}: {error}"))
     })
 }
 
@@ -1660,18 +1596,18 @@ fn set_executable(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = fs::metadata(path)
             .map_err(|error| {
-                RuntimeInstallError::new(
-                    RuntimeErrorCode::PermissionFailure,
-                    format!("failed to read permissions for {}: {error}", path.display()),
-                )
+                RuntimeErrorCode::PermissionFailure.err(format!(
+                    "failed to read permissions for {}: {error}",
+                    path.display()
+                ))
             })?
             .permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).map_err(|error| {
-            RuntimeInstallError::new(
-                RuntimeErrorCode::PermissionFailure,
-                format!("failed to set permissions for {}: {error}", path.display()),
-            )
+            RuntimeErrorCode::PermissionFailure.err(format!(
+                "failed to set permissions for {}: {error}",
+                path.display()
+            ))
         })?;
     }
     #[cfg(not(unix))]
@@ -1724,15 +1660,21 @@ fn publish(
     sync_directory(&staging.root, "root-sync", "candidate")?;
     #[cfg(test)]
     tests::after_rename(destination);
-    validate_runtime(&staging.root, destination, plan, runtime_id, worker_hash).map_err(
-        |mut error| {
-            error.message = format!(
-                "phase=post-publication runtime_state=candidate: {}",
-                error.message
-            );
-            error
-        },
+    validate_runtime(
+        &staging.root,
+        destination,
+        plan,
+        runtime_id,
+        worker_hash,
+        None,
     )
+    .map_err(|mut error| {
+        error.message = format!(
+            "phase=post-publication runtime_state=candidate: {}",
+            error.message
+        );
+        error
+    })
 }
 
 fn write_manifest(
@@ -1740,6 +1682,7 @@ fn write_manifest(
     plan: &RuntimePlan,
     runtime_id: &str,
     worker_hash: &str,
+    online_update_from: Option<&str>,
 ) -> Result<()> {
     let artifacts = plan
         .artifacts
@@ -1759,7 +1702,7 @@ fn write_manifest(
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    let manifest = json!({
+    let mut manifest = json!({
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "runtime_id": runtime_id,
         "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
@@ -1767,6 +1710,9 @@ fn write_manifest(
         "worker_script_sha256": worker_hash,
         "artifacts": artifacts,
     });
+    if let Some(version) = online_update_from {
+        manifest["online_update_from"] = json!(version);
+    }
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| publish_error("candidate-manifest", "old-or-absent", error))?;
     let path = staging.join(MANIFEST_NAME);
@@ -1802,10 +1748,8 @@ fn required_string<'a>(value: &'a JsonValue, key: &str) -> Result<&'a str> {
         .and_then(JsonValue::as_str)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| {
-            RuntimeInstallError::new(
-                RuntimeErrorCode::ConfigInvalid,
-                format!("missing or empty JSON string field: {key}"),
-            )
+            RuntimeErrorCode::ConfigInvalid
+                .err(format!("missing or empty JSON string field: {key}"))
         })
 }
 
@@ -1843,18 +1787,73 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn digest_hex(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn verify_file(path: &Path, expected: &str) -> Result<()> {
-    let bytes = fs::read(path).map_err(|error| {
-        RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            format!("failed to read artifact {}: {error}", path.display()),
-        )
+    let mut file = File::open(path).map_err(|error| {
+        RuntimeErrorCode::IntegrityFailure.err(format!(
+            "failed to read artifact {}: {error}",
+            path.display()
+        ))
     })?;
-    if sha256_hex(&bytes) != expected.to_ascii_lowercase() {
-        return Err(RuntimeInstallError::new(
-            RuntimeErrorCode::IntegrityFailure,
-            format!("artifact SHA256 mismatch: {}", path.display()),
-        ));
+    let mut hasher = HashWriter(Sha256::new());
+    std::io::copy(&mut file, &mut hasher).map_err(|error| {
+        RuntimeErrorCode::IntegrityFailure.err(format!(
+            "failed to read artifact {}: {error}",
+            path.display()
+        ))
+    })?;
+    if digest_hex(hasher.0) != expected.to_ascii_lowercase() {
+        return Err(RuntimeErrorCode::IntegrityFailure
+            .err(format!("artifact SHA256 mismatch: {}", path.display())));
+    }
+    Ok(())
+}
+
+/// Streams `source` into `destination` in one pass, hashing the written bytes
+/// with a fixed 64 KiB buffer, then verifies the digest (no full-file heap
+/// buffer and no redundant second read of the binary).
+fn copy_and_verify(source: &Path, destination: &Path, expected: &str) -> Result<()> {
+    let install_err = |error| {
+        RuntimeErrorCode::ExtractFailure.err(format!("failed to install yt-dlp binary: {error}"))
+    };
+    let mut reader = File::open(source).map_err(install_err)?;
+    let mut writer = File::create(destination).map_err(install_err)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).map_err(install_err)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read]).map_err(install_err)?;
+        hasher.update(&buffer[..read]);
+    }
+    writer.sync_all().map_err(install_err)?;
+    if digest_hex(hasher) != expected.to_ascii_lowercase() {
+        return Err(RuntimeErrorCode::ExtractFailure.err(format!(
+            "artifact SHA256 mismatch: {}",
+            destination.display()
+        )));
     }
     Ok(())
 }
@@ -2246,6 +2245,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn warm_boot_reuse_probes_the_destination_once() {
+        let fixture = Fixture::new();
+        let first = fixture.install(WORKER_SCRIPT);
+        let installed = fixture.root().join("runtime");
+        // Warm reuse spawns exactly one environment probe (post-manifest
+        // verification at the installed destination) and zero uv commands.
+        let reset = inject(Some(vec![Reply::Execute]), vec![]);
+        let reused = fixture.install(WORKER_SCRIPT);
+        INJECTIONS.with(|state| {
+            let state = state.borrow();
+            let probes: Vec<_> = state
+                .calls
+                .iter()
+                .filter(|args| args.get(3).is_some_and(|arg| arg == ENVIRONMENT_PROBE))
+                .collect();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(Path::new(&probes[0][4]), installed);
+            assert_eq!(state.calls.len(), 1);
+        });
+        assert_consumed();
+        drop(reset);
+        assert_eq!(reused, first);
+        fixture.no_staging();
+    }
+
+    #[test]
+    fn check_online_update_compares_pypi_latest_against_installed_pin() {
+        let fixture = Fixture::new();
+        fixture.install(WORKER_SCRIPT);
+        let mut config = fixture.config.clone();
+        config.plan_path = None;
+        for (pypi, expected) in [("2026.01.01", false), ("2027.12.31", true)] {
+            let body = json!({"info": {"version": pypi}}).to_string();
+            let _reset = inject(Some(vec![response(body, 200, 0)]), vec![]);
+            let check = check_online_update_blocking(&config).unwrap();
+            assert_consumed();
+            drop(_reset);
+            assert_eq!(check.current_version, "2026.09.23");
+            assert_eq!(check.latest_version, pypi);
+            assert_eq!(check.update_available, expected, "pypi={pypi}");
+        }
+    }
+
     #[derive(Debug, PartialEq)]
     struct SnapshotEntry(
         PathBuf,
@@ -2328,7 +2371,7 @@ mod tests {
                 &sha256_hex(&serde_json::to_vec(&legacy_identity).unwrap())[..16]
             );
             assert_ne!(legacy_id, first.runtime_id);
-            write_manifest(&installed, &plan, &legacy_id, &hash).unwrap();
+            write_manifest(&installed, &plan, &legacy_id, &hash, None).unwrap();
             fs::write(installed.join("old-only"), b"old").unwrap();
             let before = snapshot(&installed);
             let mut unavailable = fixture.config.clone();
@@ -2373,7 +2416,9 @@ mod tests {
         let worker = b"# different embedded build\n";
         // Record the existing offline update's real uv/probe commands, without
         // replacing their output or provisioning a managed interpreter.
-        let reset = inject(Some((0..7).map(|_| Reply::Execute).collect()), vec![]);
+        // The warm path fails manifest verification (worker hash changed) before
+        // probing, so the only probes are staging and post-publication installed.
+        let reset = inject(Some((0..5).map(|_| Reply::Execute).collect()), vec![]);
         let second = fixture.install(worker);
         INJECTIONS.with(|state| {
             let state = state.borrow();
@@ -2382,20 +2427,18 @@ mod tests {
                 .iter()
                 .filter(|args| args.get(3).is_some_and(|arg| arg == ENVIRONMENT_PROBE))
                 .collect();
-            assert_eq!(probes.len(), 4);
+            assert_eq!(probes.len(), 2);
             for args in &probes {
                 assert_eq!(args.len(), 7);
                 assert_eq!(&args[..3], ["-I", "-B", "-c"]);
                 assert_eq!(args[5], fixture.config.yt_dlp_version);
                 assert_eq!(Path::new(&args[6]), fixture.root());
             }
-            assert_eq!(Path::new(&probes[0][4]), installed);
             assert_eq!(
-                Path::new(&probes[1][4]).parent().unwrap(),
+                Path::new(&probes[0][4]).parent().unwrap(),
                 fixture.root().join("staging")
             );
-            assert_eq!(probes[1][4], probes[2][4]);
-            assert_eq!(Path::new(&probes[3][4]), installed);
+            assert_eq!(Path::new(&probes[1][4]), installed);
         });
         assert_consumed();
         drop(reset);
@@ -2413,6 +2456,7 @@ mod tests {
                 &plan,
                 &second.runtime_id,
                 &sha256_hex(worker),
+                None,
             )
             .unwrap(),
             second
@@ -2474,6 +2518,7 @@ mod tests {
                         &plan,
                         &derive_runtime_id(&plan, &hash).unwrap(),
                         &hash,
+                        None,
                     )
                     .unwrap();
                     assert!(!installed.join("old-only").exists());
@@ -2516,7 +2561,7 @@ mod tests {
         prepare_environment(&root, &staging.path, &plan, None).unwrap();
         plan.environment = probe_environment(&root, &staging.path, &plan.yt_dlp_version).unwrap();
         let id = derive_runtime_id(&plan, &hash).unwrap();
-        write_manifest(&staging.path, &plan, &id, &hash).unwrap();
+        write_manifest(&staging.path, &plan, &id, &hash, None).unwrap();
         sync_directory(&staging.path, "candidate-sync", "absent").unwrap();
         let installed = root.join("runtime");
         let paths = publish(&mut staging, &installed, None, &plan, &id, &hash).unwrap();
@@ -2526,7 +2571,7 @@ mod tests {
         drop(staging);
         assert_eq!(before, snapshot(&installed));
         assert_eq!(
-            validate_runtime(&root, &installed, &plan, &id, &hash).unwrap(),
+            validate_runtime(&root, &installed, &plan, &id, &hash, None).unwrap(),
             paths
         );
         fixture.no_staging();
@@ -2543,7 +2588,7 @@ mod tests {
         prepare_environment(&root, &staging.path, &plan, None).unwrap();
         plan.environment = probe_environment(&root, &staging.path, &plan.yt_dlp_version).unwrap();
         let id = derive_runtime_id(&plan, &hash).unwrap();
-        write_manifest(&staging.path, &plan, &id, &hash).unwrap();
+        write_manifest(&staging.path, &plan, &id, &hash, None).unwrap();
         let destination = root.join("runtime");
         fs::create_dir(&destination).unwrap();
         fs::write(destination.join("foreign"), b"not ours").unwrap();

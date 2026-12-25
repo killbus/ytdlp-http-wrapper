@@ -55,7 +55,7 @@ def report_pid(args: list[str]) -> None:
 
 
 worker_id = os.environ["YTDLP_WORKER_ID"]
-if worker_id == "slow-start":
+if worker_id == "slow-start" or os.environ.get("YTDLP_GENERATION_ID") == "slow-start-pool":
     # Delay hello so both boot and lazy replacement pay the handshake cost.
     time.sleep(2.0)
 write_frame(

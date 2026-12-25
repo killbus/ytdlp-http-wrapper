@@ -15,6 +15,8 @@ use ytdlp_http_wrapper::runtime_installer::{ensure_runtime, RuntimeConfig, Runti
 struct Cli {
     #[arg(long, hide = true)]
     prepare_online_update: bool,
+    #[arg(long, hide = true)]
+    check_online_update: bool,
     #[arg(
         long = "host",
         env = "HOST",
@@ -214,11 +216,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
-    if cli.prepare_online_update {
-        let result =
-            ytdlp_http_wrapper::runtime_installer::prepare_online_update(runtime_config(&cli))
-                .await?;
-        println!("{}", serde_json::to_string(&result)?);
+    if cli.prepare_online_update || cli.check_online_update {
+        let config = runtime_config(&cli);
+        let result = if cli.check_online_update {
+            serde_json::to_string(
+                &ytdlp_http_wrapper::runtime_installer::check_online_update(config).await?,
+            )?
+        } else {
+            serde_json::to_string(
+                &ytdlp_http_wrapper::runtime_installer::prepare_online_update(config).await?,
+            )?
+        };
+        println!("{result}");
         return Ok(());
     }
     tracing_subscriber::fmt()

@@ -8,7 +8,9 @@ use crate::{
     backend::Backend,
     models::RunResponse,
     routes::AppState,
-    runtime_installer::{self, OnlineUpdate, RuntimeConfig, RuntimePaths},
+    runtime_installer::{
+        self, stable_version, OnlineUpdate, OnlineUpdateCheck, RuntimeConfig, RuntimePaths,
+    },
     supervisor::{Failure, Reply},
 };
 
@@ -101,14 +103,71 @@ impl OnlineUpdater {
         duration: Duration,
         reply: &mut oneshot::Sender<Reply>,
     ) -> Reply {
+        let checker =
+            async |root: Arc<AppState>, remaining: Duration, reply: &mut oneshot::Sender<Reply>| {
+                self.run_installer_subcommand("--check-online-update", &root, remaining, reply)
+                    .await
+            };
+        self.update_with_checker(root, duration, reply, checker)
+            .await
+    }
+
+    async fn update_with_checker<C>(
+        &self,
+        root: Arc<AppState>,
+        duration: Duration,
+        reply: &mut oneshot::Sender<Reply>,
+        checker: C,
+    ) -> Reply
+    where
+        C: AsyncFnOnce(Arc<AppState>, Duration, &mut oneshot::Sender<Reply>) -> Reply,
+    {
         if let Some(reason) = &self.config.unsupported_reason {
             return Ok(failed(reason));
         }
         let started = Instant::now();
+        // Pre-lock PyPI comparison (design.md section 4.4): while a manifest
+        // exists, the version check runs before the write lease so healthy
+        // workers keep serving when yt-dlp is already current. A missing
+        // manifest (fresh libs_dir) preserves the lease-first behavior.
+        let manifest = self
+            .config
+            .runtime
+            .libs_dir
+            .join("runtime")
+            .join("manifest.json");
+        let mut latest = None;
+        if manifest.is_file() {
+            match checker(
+                root.clone(),
+                duration.saturating_sub(started.elapsed()),
+                &mut *reply,
+            )
+            .await
+            {
+                Ok(response) if response.exit_code == 0 => {
+                    match parse_reply::<OnlineUpdateCheck>(&response, "update check") {
+                        Ok(check) if !check.update_available => {
+                            return Ok(already_up_to_date(&check.current_version));
+                        }
+                        Ok(check) => latest = Some(check.latest_version),
+                        Err(response) => return Ok(response),
+                    }
+                }
+                // A clean check failure (PyPI outage, timeout) must not stop
+                // healthy workers: surface it like any yt-dlp execution result.
+                Ok(response) => return Ok(response),
+                Err(failure) => {
+                    // Supervision could not establish quiescence.
+                    root.begin_shutdown();
+                    return Err(failure);
+                }
+            }
+        }
         // A write lease drains running requests; new requests cannot spawn
         // against a runtime being replaced. No global execution permit is held.
         let mut active = tokio::select! {
-            result = timeout(duration, self.active.write()) => match result {
+            result = timeout(duration.saturating_sub(started.elapsed()), self.active.write()) => match result {
                 Ok(lease) => lease,
                 Err(_) => return Ok(interrupted()),
             },
@@ -118,20 +177,26 @@ impl OnlineUpdater {
         if root.shutdown.is_cancelled() || reply.is_closed() {
             return Ok(interrupted());
         }
-        if let Backend::Resident(Some(manager)) = &active.state.backend {
-            if let Err(error) = manager.shutdown().await {
-                root.begin_shutdown();
-                return Err(Failure::new("UPDATE_STOP_FAILURE", error));
+        // Close the concurrent-update race: another update may have activated
+        // a runtime at or above the checked version while this one waited.
+        if let Some(latest) = &latest {
+            if !version_is_newer(latest, &active.version) {
+                return Ok(already_up_to_date(&active.version));
             }
         }
+        stop_resident_backend(&active.state.backend, &root).await?;
 
         let result = self
-            .install(&root, duration.saturating_sub(started.elapsed()), reply)
+            .run_installer_subcommand(
+                "--prepare-online-update",
+                &root,
+                duration.saturating_sub(started.elapsed()),
+                reply,
+            )
             .await;
         let update = match result {
             Ok(response) if response.exit_code == 0 => {
-                serde_json::from_str::<OnlineUpdate>(&response.stdout)
-                    .map_err(|e| failed(&format!("Invalid installer result: {e}")))
+                parse_reply::<OnlineUpdate>(&response, "installer result")
             }
             Ok(response) => Err(response),
             Err(error) => {
@@ -159,79 +224,36 @@ impl OnlineUpdater {
                                     || reply.is_closed()
                                     || started.elapsed() >= duration =>
                             {
-                                if let Backend::Resident(Some(manager)) = &backend {
-                                    if let Err(error) = manager.shutdown().await {
-                                        root.begin_shutdown();
-                                        return Err(Failure::new("UPDATE_STOP_FAILURE", error));
-                                    }
-                                }
+                                stop_resident_backend(&backend, &root).await?;
                                 interrupted()
                             }
                             Activation::Started => {
                                 if let Err(error) = runtime_installer::finish_online_update(
                                     &self.config.runtime.libs_dir,
                                 ) {
-                                    if let Backend::Resident(Some(manager)) = &backend {
-                                        if let Err(stop_error) = manager.shutdown().await {
-                                            root.begin_shutdown();
-                                            return Err(Failure::new(
-                                                "UPDATE_STOP_FAILURE",
-                                                stop_error,
-                                            ));
-                                        }
-                                    }
+                                    stop_resident_backend(&backend, &root).await?;
                                     failed(&error.to_string())
                                 } else {
-                                    let text = if update.previous_version == update.version {
-                                        format!(
-                                            "yt-dlp {} is already up to date.\n",
-                                            update.version
-                                        )
-                                    } else {
-                                        format!(
-                                            "Updated yt-dlp {} -> {}.\n",
-                                            update.previous_version, update.version
-                                        )
-                                    };
+                                    let response = update_response(&update);
                                     active.state = execution_state(&root, &update.paths, backend);
                                     active.paths = update.paths;
                                     active.version = update.version;
-                                    return Ok(RunResponse {
-                                        exit_code: 0,
-                                        stdout: text,
-                                        stderr: String::new(),
-                                    });
+                                    return Ok(response);
                                 }
                             }
                             Activation::StartError(error) => {
                                 // start() can have started earlier slots. Stop
                                 // them before restoring paths used by those
                                 // processes (baseline contract preserved).
-                                if let Backend::Resident(Some(manager)) = &backend {
-                                    if let Err(stop_error) = manager.shutdown().await {
-                                        root.begin_shutdown();
-                                        return Err(Failure::new(
-                                            "UPDATE_STOP_FAILURE",
-                                            stop_error,
-                                        ));
-                                    }
-                                }
+                                stop_resident_backend(&backend, &root).await?;
                                 failed(&error)
                             }
                             Activation::TimedOut => {
                                 // Timeout during activation: stop the partial
-                                // backend (UPDATE_STOP_FAILURE if stopping
-                                // fails) and fall through to recover_online_update
-                                // + old-backend restart (design.md section 4.6).
-                                if let Backend::Resident(Some(manager)) = &backend {
-                                    if let Err(stop_error) = manager.shutdown().await {
-                                        root.begin_shutdown();
-                                        return Err(Failure::new(
-                                            "UPDATE_STOP_FAILURE",
-                                            stop_error,
-                                        ));
-                                    }
-                                }
+                                // backend and fall through to
+                                // recover_online_update + old-backend restart
+                                // (design.md section 4.6).
+                                stop_resident_backend(&backend, &root).await?;
                                 interrupted()
                             }
                         }
@@ -271,8 +293,12 @@ impl OnlineUpdater {
         Ok(response)
     }
 
-    async fn install(
+    /// Runs this binary's installer subprocess (`--check-online-update` or
+    /// `--prepare-online-update`) under full CLI supervisor containment of
+    /// `curl` and `uv`.
+    async fn run_installer_subcommand(
         &self,
+        flag: &str,
         root: &Arc<AppState>,
         duration: Duration,
         reply: &mut oneshot::Sender<Reply>,
@@ -282,7 +308,7 @@ impl OnlineUpdater {
         }
         let config = &self.config.runtime;
         let mut args = vec![
-            "--prepare-online-update".to_owned(),
+            flag.to_owned(),
             "--libs-dir".to_owned(),
             config.libs_dir.to_string_lossy().into_owned(),
             "--runtime-yt-dlp-version".to_owned(),
@@ -326,6 +352,60 @@ impl OnlineUpdater {
         }
         result
     }
+}
+
+/// Deserializes a successful installer subprocess reply; a malformed payload
+/// is a clean CLI-level failure, not a supervisor fault.
+fn parse_reply<T: serde::de::DeserializeOwned>(
+    response: &RunResponse,
+    stage: &str,
+) -> Result<T, RunResponse> {
+    serde_json::from_str(&response.stdout)
+        .map_err(|error| failed(&format!("Invalid {stage} result: {error}")))
+}
+
+/// Orders two yt-dlp versions; an unparseable candidate is treated as newer
+/// so the prepare subprocess makes the final call.
+fn version_is_newer(candidate: &str, active: &str) -> bool {
+    match (stable_version(candidate), stable_version(active)) {
+        (Ok(candidate), Ok(active)) => candidate > active,
+        _ => true,
+    }
+}
+
+fn already_up_to_date(version: &str) -> RunResponse {
+    RunResponse {
+        exit_code: 0,
+        stdout: format!("yt-dlp {version} is already up to date.\n"),
+        stderr: String::new(),
+    }
+}
+
+fn update_response(update: &OnlineUpdate) -> RunResponse {
+    if update.previous_version == update.version {
+        already_up_to_date(&update.version)
+    } else {
+        RunResponse {
+            exit_code: 0,
+            stdout: format!(
+                "Updated yt-dlp {} -> {}.\n",
+                update.previous_version, update.version
+            ),
+            stderr: String::new(),
+        }
+    }
+}
+
+/// Stops the resident backend, mapping a shutdown failure to
+/// UPDATE_STOP_FAILURE and closing admission (shared by every update phase).
+async fn stop_resident_backend(backend: &Backend, root: &AppState) -> Result<(), Failure> {
+    if let Backend::Resident(Some(manager)) = backend {
+        if let Err(error) = manager.shutdown().await {
+            root.begin_shutdown();
+            return Err(Failure::new("UPDATE_STOP_FAILURE", error));
+        }
+    }
+    Ok(())
 }
 
 fn execution_state(root: &AppState, paths: &RuntimePaths, backend: Backend) -> Arc<AppState> {
@@ -524,6 +604,132 @@ mod tests {
             Activation::TimedOut
         ));
         backend.shutdown().await;
+    }
+
+    /// AC4 (design.md section 4.4): an up-to-date online update returns
+    /// before taking the write lease, so the resident worker keeps serving,
+    /// concurrent readers are never blocked, and no worker is retired,
+    /// replaced, or restarted.
+    #[tokio::test]
+    async fn noop_update_keeps_resident_workers_and_never_blocks_readers() {
+        let Some(python) = resident_python() else {
+            eprintln!("skipping no-op update test because Python is unavailable");
+            return;
+        };
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let libs_dir = runtime_dir.path().join("libs");
+        // Only the manifest's existence gates the pre-lock check; the
+        // deterministic checker below stands in for the PyPI comparison.
+        std::fs::create_dir_all(libs_dir.join("runtime")).unwrap();
+        std::fs::write(libs_dir.join("runtime").join("manifest.json"), "{}").unwrap();
+        let config = RuntimeConfig {
+            libs_dir: libs_dir.clone(),
+            plan_path: None,
+            yt_dlp_version: "2026.10.26".into(),
+            python_release_tag: None,
+            python_request: None,
+            uv_path: "uv".into(),
+            worker_yt_dlp_version: None,
+        };
+        let manager = Arc::new(ResidentWorkerManager::for_pool_size(
+            ResidentWorkerConfig {
+                python_path: python,
+                worker_path: PathBuf::from("tests/fixtures/resident_worker_runtime.py"),
+                python_path_entries: vec![PathBuf::from("tests/fixtures")],
+                generation_id: "generation-noop-update".into(),
+                worker_id: "worker-noop-update".into(),
+                expected_yt_dlp_version: "fixture-version".into(),
+                temp_dir: Some(runtime_dir.path().to_path_buf()),
+            },
+            1,
+        ));
+        manager.ensure_started().await.unwrap();
+        async fn worker_pid(
+            manager: &ResidentWorkerManager,
+            dir: &std::path::Path,
+            label: &str,
+        ) -> String {
+            let pid_path = dir.join(format!("{label}.pid"));
+            let result = manager
+                .execute(label, vec![format!("report-pid:{}", pid_path.display())])
+                .await
+                .unwrap();
+            assert_eq!(result.exit_code, 0);
+            std::fs::read_to_string(pid_path).unwrap()
+        }
+        let pid_before = worker_pid(&manager, runtime_dir.path(), "noop-before").await;
+
+        let paths = RuntimePaths {
+            binary_path: "unused".into(),
+            python_path: "unused".into(),
+            worker_path: "unused".into(),
+            python_path_entries: vec![],
+            runtime_id: "old".into(),
+        };
+        let state = Arc::new(
+            AppState::new(paths.binary_path.clone(), 1, None)
+                .with_backend(Backend::Resident(Some(manager.clone())))
+                .with_updates(
+                    UpdateConfig {
+                        runtime: config,
+                        pool_size: 1,
+                        extra_python_paths: vec![],
+                        unsupported_reason: None,
+                    },
+                    paths,
+                    "2026.10.26".into(),
+                ),
+        );
+        let updater = state.updater.as_ref().unwrap();
+        // A concurrent reader lease must survive the entire no-op update.
+        let reader = updater.active.read().await;
+        let result = timeout(Duration::from_secs(30), {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let updater = state.updater.as_ref().unwrap();
+                let check = OnlineUpdateCheck {
+                    current_version: "2026.10.26".into(),
+                    latest_version: "2026.10.26".into(),
+                    update_available: false,
+                };
+                let checker =
+                    async move |_root: Arc<AppState>,
+                                _remaining: Duration,
+                                _reply: &mut oneshot::Sender<Reply>| {
+                        Ok(RunResponse {
+                            exit_code: 0,
+                            stdout: serde_json::to_string(&check).unwrap(),
+                            stderr: String::new(),
+                        })
+                    };
+                let (mut reply, _receiver) = oneshot::channel();
+                updater
+                    .update_with_checker(
+                        state.clone(),
+                        Duration::from_secs(30),
+                        &mut reply,
+                        checker,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.message))
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reader.version, "2026.10.26");
+        drop(reader);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, "yt-dlp 2026.10.26 is already up to date.\n");
+        assert_eq!(result.stderr, "");
+        assert!(!state.shutdown.is_cancelled());
+        assert_eq!(state.semaphore.available_permits(), 1);
+        let health = manager.pool().health();
+        assert_eq!(health.retires, 0);
+        assert_eq!(health.replacements, 0);
+        // The same worker process still serves requests after the no-op.
+        let pid_after = worker_pid(&manager, runtime_dir.path(), "noop-after").await;
+        assert_eq!(pid_after, pid_before);
     }
 
     /// Locates a Python interpreter for resident-backend test setups.

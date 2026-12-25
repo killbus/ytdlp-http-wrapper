@@ -1,34 +1,48 @@
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use serde::Deserialize;
-use serde_json::json;
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{ChildStderr, ChildStdin, ChildStdout},
-    time::{timeout, Duration},
-};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::time::{timeout, Duration};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    models::RunResponse,
-    worker_protocol::{read_frame, write_frame, Frame, MessageType, PROTOCOL_VERSION},
-};
+use crate::{models::RunResponse, process::*, worker_protocol::*};
 
-const STARTUP_REQUEST_ID: &str = "startup";
+const STARTUP_ID: &str = "startup";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLATION_GRACE: Duration = Duration::from_millis(500);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DIAGNOSTIC_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RESULT_STREAM_BYTES: usize = 10 * 1024 * 1024;
+const UNHEALTHY: &str = "worker has been retired and cannot accept another request";
+const CANCELLED: &str = "resident worker request was cancelled before completion";
+const TIMED_OUT: &str = "resident worker request exceeded its deadline";
+const OUTPUT_LIMIT: &str = "worker result exceeded the 10 MiB per-stream limit";
+#[cfg(unix)]
+const REAP_WHAT: &str = "worker process group was not reaped before deadline";
+#[cfg(not(unix))]
+const REAP_WHAT: &str = "worker job was not reaped before deadline";
+
+fn err(code: &'static str, message: impl fmt::Display) -> ResidentWorkerError {
+    ResidentWorkerError::new(code, message)
+}
+fn serr(e: impl fmt::Display) -> ResidentWorkerError {
+    err("WORKER_SPAWN_FAILURE", e)
+}
+fn sherr(e: impl fmt::Display) -> ResidentWorkerError {
+    err("WORKER_SHUTDOWN_FAILURE", e)
+}
+fn herr(e: impl fmt::Display) -> ResidentWorkerError {
+    err("WORKER_HANDSHAKE_FAILURE", e)
+}
+fn terr(e: impl fmt::Display) -> ResidentWorkerError {
+    err("WORKER_TERMINATION_FAILURE", e)
+}
 
 #[derive(Clone, Debug)]
 pub struct ResidentWorkerConfig {
@@ -38,8 +52,7 @@ pub struct ResidentWorkerConfig {
     pub generation_id: String,
     pub worker_id: String,
     pub expected_yt_dlp_version: String,
-    /// Parent directory for per-request temporary files, mirroring the CLI
-    /// backend's `--temp-dir`. `None` uses the system temporary directory.
+    /// Per-request temp parent (CLI `--temp-dir` parity); `None` = system temp.
     pub temp_dir: Option<PathBuf>,
 }
 
@@ -49,35 +62,33 @@ pub struct ResidentWorkerError {
     message: String,
 }
 
+#[rustfmt::skip]
 impl ResidentWorkerError {
     fn new(code: impl Into<String>, message: impl fmt::Display) -> Self {
-        Self {
-            code: code.into(),
-            message: message.to_string(),
-        }
+        Self { code: code.into(), message: message.to_string() }
     }
-
     pub(crate) fn manager_error(code: impl Into<String>, message: impl fmt::Display) -> Self {
         Self::new(code, message)
     }
-
-    pub fn code(&self) -> &str {
-        &self.code
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
+    pub fn code(&self) -> &str { &self.code }
+    pub fn message(&self) -> &str { &self.message }
 }
 
 impl fmt::Display for ResidentWorkerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.code, self.message)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
     }
 }
 
 impl std::error::Error for ResidentWorkerError {}
 
+impl From<ProtocolError> for ResidentWorkerError {
+    fn from(error: ProtocolError) -> Self {
+        Self::new("WORKER_PROTOCOL_FAILURE", error)
+    }
+}
+
+#[derive(Debug)]
 pub struct ResidentWorker {
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
@@ -92,58 +103,43 @@ pub struct ResidentWorker {
     temp_dir: Option<PathBuf>,
 }
 
-impl fmt::Debug for ResidentWorker {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ResidentWorker")
-            .field("process_id", &self.process_id())
-            .field("generation_id", &self.generation_id)
-            .field("worker_id", &self.worker_id)
-            .field("healthy", &self.healthy)
-            .finish_non_exhaustive()
-    }
-}
-
+#[rustfmt::skip]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HelloPayload {
-    protocol_version: u32,
-    yt_dlp_version: String,
-    python_version: String,
-    generation_id: String,
-    worker_id: String,
+    protocol_version: u32, yt_dlp_version: String, python_version: String,
+    generation_id: String, worker_id: String,
 }
-
+#[rustfmt::skip]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResultPayload {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-}
-
+struct ResultPayload { exit_code: i32, stdout: String, stderr: String }
+#[rustfmt::skip]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ErrorPayload {
-    code: String,
-    message: String,
+struct ErrorPayload { code: String, message: String }
+#[rustfmt::skip]
+#[derive(Serialize)]
+struct RunRequestPayload<'a> { args: &'a [String], request_temp: &'a str }
+
+// Untagged wire read; shape mismatches fall to `Other`, rejected by dispatch.
+#[rustfmt::skip]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RunReplyPayload {
+    Result(ResultPayload), Error(ErrorPayload), #[expect(dead_code)] Other(Value),
 }
 
-/// How the in-flight request settled. Kept separate from
-/// `Result<RunResponse, ResidentWorkerError>` so `run_request` can decide the
-/// retirement path after the cancellation race, without running the
-/// termination sequence inside a `select!` branch.
-enum Dispatched {
-    Response(RunResponse),
-    Failure(ResidentWorkerError),
-    Deadline,
-    Cancelled,
+// Deadline expiry and caller cancellation both retire via cancel-then-terminate.
+
+fn retires_on(error: &ResidentWorkerError) -> bool {
+    let code = error.code();
+    code == "WORKER_PROTOCOL_FAILURE" || code == "WORKER_OUTPUT_LIMIT"
 }
 
 impl ResidentWorker {
     pub async fn start(config: ResidentWorkerConfig) -> Result<Self, ResidentWorkerError> {
         let python_path = join_python_path(&config.python_path_entries)?;
-
         let mut command = CommandWrap::with_new(&config.python_path, |command| {
             command
                 .arg(&config.worker_path)
@@ -156,32 +152,17 @@ impl ResidentWorker {
                 command.env("PYTHONPATH", python_path);
             }
         });
-        command.wrap(KillOnDrop);
+        wrap_contained(&mut command);
+        fn piped<E>(pipe: Option<E>, name: &str) -> Result<E, ResidentWorkerError> {
+            pipe.ok_or_else(|| serr(format!("worker {name} was not piped")))
+        }
+        let mut child = command.spawn().map_err(serr)?;
         #[cfg(unix)]
-        command.wrap(ProcessGroup::leader());
-        #[cfg(windows)]
-        command.wrap(JobObject);
-
-        let mut child = command
-            .spawn()
-            .map_err(|error| ResidentWorkerError::new("WORKER_SPAWN_FAILURE", error))?;
-        #[cfg(unix)]
-        let pgid = child.id().ok_or_else(|| {
-            ResidentWorkerError::new(
-                "WORKER_SPAWN_FAILURE",
-                "worker process ID was unavailable after spawn",
-            )
-        })? as i32;
-        let stdin = child.stdin().take().ok_or_else(|| {
-            ResidentWorkerError::new("WORKER_SPAWN_FAILURE", "worker stdin was not piped")
-        })?;
-        let stdout = child.stdout().take().ok_or_else(|| {
-            ResidentWorkerError::new("WORKER_SPAWN_FAILURE", "worker stdout was not piped")
-        })?;
-        let stderr = child.stderr().take().ok_or_else(|| {
-            ResidentWorkerError::new("WORKER_SPAWN_FAILURE", "worker stderr was not piped")
-        })?;
-
+        let pgid = child_pgid(&*child)
+            .ok_or_else(|| serr("worker process ID was unavailable after spawn"))?;
+        let stdin = piped(child.stdin().take(), "stdin")?;
+        let stdout = piped(child.stdout().take(), "stdout")?;
+        let stderr = piped(child.stderr().take(), "stderr")?;
         let mut worker = Self {
             child,
             #[cfg(unix)]
@@ -195,9 +176,7 @@ impl ResidentWorker {
             healthy: true,
             temp_dir: config.temp_dir,
         };
-
-        let handshake = worker.handshake(&config.expected_yt_dlp_version).await;
-        if let Err(error) = handshake {
+        if let Err(error) = worker.handshake(&config.expected_yt_dlp_version).await {
             return Err(worker.terminate_preserving(error).await);
         }
         Ok(worker)
@@ -206,7 +185,6 @@ impl ResidentWorker {
     pub fn process_id(&self) -> Option<u32> {
         self.child.id()
     }
-
     pub fn is_healthy(&self) -> bool {
         self.healthy
     }
@@ -219,7 +197,6 @@ impl ResidentWorker {
         self.execute_with_deadline(request_id, args, None, CancellationToken::new())
             .await
     }
-
     pub async fn execute_with_timeout(
         &mut self,
         request_id: &str,
@@ -230,10 +207,7 @@ impl ResidentWorker {
             .await
     }
 
-    /// Bounded-deadline dispatch that also observes a caller-owned cancellation
-    /// trigger. Design section 5: a cancellation sends the cooperative cancel
-    /// frame for the active request, waits out the bounded grace period, and
-    /// then terminates and replaces the whole worker.
+    /// Bounded-deadline dispatch that also observes caller-owned cancellation.
     pub async fn execute_with_cancellation(
         &mut self,
         request_id: &str,
@@ -253,197 +227,104 @@ impl ResidentWorker {
         cancel: CancellationToken,
     ) -> Result<RunResponse, ResidentWorkerError> {
         if !self.healthy {
-            return Err(ResidentWorkerError::new(
-                "WORKER_UNHEALTHY",
-                "worker has been retired and cannot accept another request",
-            ));
+            return Err(err("WORKER_UNHEALTHY", UNHEALTHY));
         }
-
-        // Per-request temp-directory ownership mirrors the CLI supervisor: the
-        // controller creates the owned directory before dispatch and removes it
-        // explicitly on every settle path (success, timeout, or protocol
-        // failure). The worker only borrows the directory for the request.
-        let temp = RequestTemp::new(&self.temp_dir)?;
-        let request_temp = temp.path().to_path_buf();
-        let result = self
-            .run_request(request_id, args, duration, &request_temp, cancel)
-            .await;
-        let cleanup = temp.settle();
+        let temp = create_owned_temp_dir(self.temp_dir.as_deref(), "ytdlp-worker-request-")
+            .map_err(|error| err("TEMP_FAILURE", error))?;
+        // Retirement runs after the select race so the cancel grace is never dropped.
+        // The select yields Result(_, cancelled); the cancelled side retires below.
+        let dispatched = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(true),
+            dispatched = async {
+                let inner = self.execute_inner(request_id, args, temp.path());
+                match duration {
+                    Some(duration) => timeout(duration, inner)
+                        .await
+                        .map_or(Err(false), Ok),
+                    None => Ok(inner.await),
+                }
+            } => dispatched,
+        };
+        let result = match dispatched {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) if !retires_on(&error) => Err(error),
+            Ok(Err(error)) => {
+                self.healthy = false;
+                Err(self.terminate_preserving(error).await)
+            }
+            // Always retired: the adapter cannot prove cancel-frame completion.
+            Err(cancelled) => {
+                self.healthy = false;
+                let cancel_sent = self.send_empty(MessageType::Cancel, request_id).await;
+                if cancel_sent.is_ok() {
+                    let grace = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE");
+                    let _ = timeout(CANCELLATION_GRACE, grace).await;
+                }
+                let (code, message) = if cancelled {
+                    ("WORKER_CANCELLED", CANCELLED)
+                } else {
+                    ("WORKER_TIMEOUT", TIMED_OUT)
+                };
+                let preserved = self.terminate_preserving(err(code, message)).await;
+                if cancelled && preserved.code() == "WORKER_CANCELLED" {
+                    Ok(RunResponse {
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Err(preserved)
+                }
+            }
+        };
+        let cleanup = close_temp_dir(temp).err().map(|(path, error)| {
+            err(
+                "TEMP_CLEANUP_FAILURE",
+                format!("{}: {error}", path.display()),
+            )
+        });
         match (result, cleanup) {
             (Ok(response), None) => Ok(response),
             (Ok(_), Some(cleanup)) => Err(cleanup),
             (Err(error), None) => Err(error),
-            (Err(error), Some(cleanup)) => Err(ResidentWorkerError::new(
+            (Err(error), Some(cleanup)) => Err(err(
                 "TEMP_CLEANUP_FAILURE",
                 format!("original failure: {error}; {cleanup}"),
             )),
         }
     }
-
-    async fn run_request(
-        &mut self,
-        request_id: &str,
-        args: Vec<String>,
-        duration: Option<Duration>,
-        request_temp: &Path,
-        cancel: CancellationToken,
-    ) -> Result<RunResponse, ResidentWorkerError> {
-        // Race the request against the caller's cancellation trigger. Retirement
-        // runs after the race so the cooperative cancel frame and its bounded
-        // grace period are never dropped mid-sequence.
-        let dispatched = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Dispatched::Cancelled,
-            dispatched = self.dispatch(request_id, args, duration, request_temp) => dispatched,
-        };
-        match dispatched {
-            Dispatched::Response(response) => Ok(response),
-            // A structured business error must not retire the worker.
-            Dispatched::Failure(error)
-                if !matches!(
-                    error.code(),
-                    "WORKER_PROTOCOL_FAILURE" | "WORKER_OUTPUT_LIMIT"
-                ) =>
-            {
-                Err(error)
-            }
-            Dispatched::Failure(error) => {
-                self.healthy = false;
-                Err(self.terminate_preserving(error).await)
-            }
-            Dispatched::Deadline => {
-                self.healthy = false;
-                self.cancel_active_request(request_id).await;
-                let error = ResidentWorkerError::new(
-                    "WORKER_TIMEOUT",
-                    "resident worker request exceeded its deadline",
-                );
-                Err(self.terminate_preserving(error).await)
-            }
-            Dispatched::Cancelled => self.retire_cancelled(request_id).await,
-        }
-    }
-
-    /// Sends the request frame and waits for the worker to settle it, bounded by
-    /// the request deadline. Retirement decisions are made by `run_request`.
-    async fn dispatch(
-        &mut self,
-        request_id: &str,
-        args: Vec<String>,
-        duration: Option<Duration>,
-        request_temp: &Path,
-    ) -> Dispatched {
-        let result = match duration {
-            Some(duration) => {
-                match timeout(duration, self.execute_inner(request_id, args, request_temp)).await {
-                    Ok(result) => result,
-                    Err(_) => return Dispatched::Deadline,
-                }
-            }
-            None => self.execute_inner(request_id, args, request_temp).await,
-        };
-        match result {
-            Ok(response) => Dispatched::Response(response),
-            Err(error) => Dispatched::Failure(error),
-        }
-    }
-
-    /// Retires the worker after the caller cancelled the active request and
-    /// reports the request as interrupted, mirroring the CLI supervisor's
-    /// cancellation shape (HTTP 200 with `exit_code: -1`).
-    ///
-    /// The worker is always retired: the Python adapter does not read frames
-    /// while it executes, so completion of the cancel frame cannot be proven
-    /// for the active request (see review/owner-decisions.md, finding 1).
-    async fn retire_cancelled(
-        &mut self,
-        request_id: &str,
-    ) -> Result<RunResponse, ResidentWorkerError> {
-        self.healthy = false;
-        self.cancel_active_request(request_id).await;
-        let cancelled = ResidentWorkerError::new(
-            "WORKER_CANCELLED",
-            "resident worker request was cancelled before completion",
-        );
-        let preserved = self.terminate_preserving(cancelled).await;
-        if preserved.code() == "WORKER_CANCELLED" {
-            return Ok(RunResponse {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-        }
-        Err(preserved)
-    }
-
-    async fn cancel_active_request(&mut self, request_id: &str) {
-        let Ok(frame) = cancellation_frame(request_id) else {
-            return;
-        };
-        if write_frame(&mut self.stdin, &frame).await.is_err() {
-            return;
-        }
-
-        // The current Python adapter is single-threaded, so cancellation is
-        // cooperative only when the active request can return to its protocol
-        // loop. Bound the grace period and then reclaim the whole process tree.
-        let _ = timeout(
-            CANCELLATION_GRACE,
-            self.read_frame_or_diagnostic("WORKER_PROTOCOL_FAILURE"),
-        )
-        .await;
-    }
-
     async fn execute_inner(
         &mut self,
         request_id: &str,
         args: Vec<String>,
         request_temp: &Path,
     ) -> Result<RunResponse, ResidentWorkerError> {
-        // The run payload carries the controller-owned request directory; the
-        // worker only borrows it for the duration of the request. Windows
-        // verbatim prefixes are stripped so the child's TMPDIR uses normal
-        // Win32 syntax (process-lifecycle.md: PyInstaller fails to create
-        // extraction directories with verbatim TEMP paths).
-        let frame = Frame::new(
-            MessageType::Run,
-            request_id,
-            json!({
-                "args": args,
-                "request_temp": normalize_child_temp_path(request_temp)
-                    .to_string_lossy()
-                    .into_owned(),
-            }),
-        )
-        .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-        write_frame(&mut self.stdin, &frame)
-            .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-
-        let response = self
-            .read_frame_or_diagnostic("WORKER_PROTOCOL_FAILURE")
-            .await?
-            .ok_or_else(|| {
-                ResidentWorkerError::new(
-                    "WORKER_PROTOCOL_FAILURE",
-                    "worker closed stdout during request",
-                )
-            })?;
-        response
-            .validate_request_id(request_id)
-            .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-
-        match response.message_type {
-            MessageType::Result => {
-                let result: ResultPayload = serde_json::from_value(response.payload)
-                    .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
+        // Borrowed temp dir; verbatim prefixes stripped for PyInstaller.
+        let temp = normalize_child_temp_path(request_temp)
+            .to_string_lossy()
+            .into_owned();
+        let payload = RunRequestPayload {
+            args: &args,
+            request_temp: &temp,
+        };
+        write_typed_frame(&mut self.stdin, MessageType::Run, request_id, &payload).await?;
+        let reply = self
+            .recv_typed::<RunReplyPayload>("WORKER_PROTOCOL_FAILURE")
+            .await?;
+        let reply = reply.ok_or_else(|| {
+            err(
+                "WORKER_PROTOCOL_FAILURE",
+                "worker closed stdout during request",
+            )
+        })?;
+        reply.validate_request_id(request_id)?;
+        match (reply.message_type, reply.payload) {
+            (MessageType::Result, RunReplyPayload::Result(result)) => {
                 if result.stdout.len() > MAX_RESULT_STREAM_BYTES
                     || result.stderr.len() > MAX_RESULT_STREAM_BYTES
                 {
-                    return Err(ResidentWorkerError::new(
-                        "WORKER_OUTPUT_LIMIT",
-                        "worker result exceeded the 10 MiB per-stream limit",
-                    ));
+                    return Err(err("WORKER_OUTPUT_LIMIT", OUTPUT_LIMIT));
                 }
                 Ok(RunResponse {
                     exit_code: result.exit_code,
@@ -451,14 +332,14 @@ impl ResidentWorker {
                     stderr: result.stderr,
                 })
             }
-            MessageType::Error => {
-                let error: ErrorPayload = serde_json::from_value(response.payload)
-                    .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-                // Surface the worker's structured business code verbatim; a
-                // business error must not retire the worker.
+            (MessageType::Error, RunReplyPayload::Error(error)) => {
                 Err(ResidentWorkerError::new(error.code, error.message))
             }
-            message_type => Err(ResidentWorkerError::new(
+            (MessageType::Result, _) | (MessageType::Error, _) => Err(err(
+                "WORKER_PROTOCOL_FAILURE",
+                "reply payload did not match its message type",
+            )),
+            (message_type, _) => Err(err(
                 "WORKER_PROTOCOL_FAILURE",
                 format!("unexpected response message: {message_type:?}"),
             )),
@@ -466,81 +347,52 @@ impl ResidentWorker {
     }
 
     pub async fn shutdown(mut self) -> Result<(), ResidentWorkerError> {
-        match self.shutdown_inner().await {
+        match self.exchange().await {
             Ok(()) => Ok(()),
             Err(error) => Err(self.terminate_preserving(error).await),
         }
     }
 
-    async fn shutdown_inner(&mut self) -> Result<(), ResidentWorkerError> {
-        let request_id = "shutdown";
-        let frame = Frame::new(MessageType::Shutdown, request_id, json!({}))
-            .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-        write_frame(&mut self.stdin, &frame)
-            .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-
-        let response = timeout(
-            SHUTDOWN_TIMEOUT,
-            self.read_frame_or_diagnostic("WORKER_PROTOCOL_FAILURE"),
-        )
-        .await
-        .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))??
-        .ok_or_else(|| {
-            ResidentWorkerError::new(
-                "WORKER_SHUTDOWN_FAILURE",
-                "worker closed stdout before shutdown acknowledgement",
-            )
-        })?;
-        response
-            .validate_request_id(request_id)
-            .map_err(|error| ResidentWorkerError::new("WORKER_PROTOCOL_FAILURE", error))?;
-        if response.message_type != MessageType::Result
-            || response.payload != json!({ "shutdown": true })
-        {
-            return Err(ResidentWorkerError::new(
-                "WORKER_SHUTDOWN_FAILURE",
-                "worker returned an invalid shutdown acknowledgement",
-            ));
+    async fn exchange(&mut self) -> Result<(), ResidentWorkerError> {
+        self.send_empty(MessageType::Shutdown, "shutdown").await?;
+        let reply = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE");
+        let reply = timeout(SHUTDOWN_TIMEOUT, reply).await.map_err(sherr)??;
+        let reply =
+            reply.ok_or_else(|| sherr("worker closed stdout before shutdown acknowledgement"))?;
+        reply.validate_request_id("shutdown")?;
+        let acknowledged = reply.payload == json!({"shutdown": true});
+        if reply.message_type != MessageType::Result || !acknowledged {
+            return Err(sherr("worker returned an invalid shutdown acknowledgement"));
         }
-
-        self.stdin
-            .shutdown()
-            .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?;
+        self.stdin.shutdown().await.map_err(sherr)?;
         let status = timeout(SHUTDOWN_TIMEOUT, self.child.inner_mut().wait())
             .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?;
+            .map_err(sherr)?
+            .map_err(sherr)?;
         #[cfg(unix)]
         if timeout(REAP_TIMEOUT, wait_for_group(self.pgid))
             .await
             .is_err()
         {
-            return Err(ResidentWorkerError::new(
-                "WORKER_SHUTDOWN_FAILURE",
-                "worker descendants remained after graceful shutdown",
-            ));
+            return Err(sherr("worker descendants remained after graceful shutdown"));
         }
         #[cfg(windows)]
-        timeout(REAP_TIMEOUT, self.child.wait())
+        timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child))
             .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?;
-        self.capture_remaining_diagnostics()
-            .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_SHUTDOWN_FAILURE", error))?;
+            .map_err(sherr)?
+            .map_err(sherr)?;
+        let mut buffer = [0_u8; 8192];
+        while let size @ 1.. = self.stderr.read(&mut buffer).await.map_err(sherr)? {
+            self.append_diagnostics(&buffer[..size]);
+        }
         if !status.success() {
-            return Err(ResidentWorkerError::new(
-                "WORKER_SHUTDOWN_FAILURE",
-                format!(
-                    "worker exited with {status}; diagnostics: {}",
-                    String::from_utf8_lossy(&self.diagnostics)
-                ),
-            ));
+            return Err(sherr(format!(
+                "worker exited with {status}; diagnostics: {}",
+                String::from_utf8_lossy(&self.diagnostics)
+            )));
         }
         if !self.diagnostics.is_empty() {
-            return Err(ResidentWorkerError::new(
+            return Err(err(
                 "WORKER_PROTOCOL_FAILURE",
                 "worker wrote diagnostics during a clean lifecycle",
             ));
@@ -548,88 +400,54 @@ impl ResidentWorker {
         Ok(())
     }
 
-    async fn handshake(
-        &mut self,
-        expected_yt_dlp_version: &str,
-    ) -> Result<(), ResidentWorkerError> {
-        let hello = timeout(
-            STARTUP_TIMEOUT,
-            self.read_frame_or_diagnostic("WORKER_HANDSHAKE_FAILURE"),
-        )
-        .await
-        .map_err(|error| ResidentWorkerError::new("WORKER_HANDSHAKE_FAILURE", error))??
-        .ok_or_else(|| {
-            ResidentWorkerError::new(
-                "WORKER_HANDSHAKE_FAILURE",
-                "worker closed stdout before hello",
-            )
-        })?;
+    async fn handshake(&mut self, expected: &str) -> Result<(), ResidentWorkerError> {
+        let hello = self.recv_typed::<HelloPayload>("WORKER_HANDSHAKE_FAILURE");
+        let hello = timeout(STARTUP_TIMEOUT, hello).await.map_err(herr)??;
+        let hello = hello.ok_or_else(|| herr("worker closed stdout before hello"))?;
         if hello.message_type != MessageType::Hello {
-            return Err(ResidentWorkerError::new(
-                "WORKER_HANDSHAKE_FAILURE",
-                "worker's first frame was not hello",
-            ));
+            return Err(herr("worker's first frame was not hello"));
         }
-        hello
-            .validate_request_id(STARTUP_REQUEST_ID)
-            .map_err(|error| ResidentWorkerError::new("WORKER_HANDSHAKE_FAILURE", error))?;
-        let payload: HelloPayload = serde_json::from_value(hello.payload)
-            .map_err(|error| ResidentWorkerError::new("WORKER_HANDSHAKE_FAILURE", error))?;
+        hello.validate_request_id(STARTUP_ID).map_err(herr)?;
+        let payload = hello.payload;
         if payload.protocol_version != PROTOCOL_VERSION
             || payload.generation_id != self.generation_id
             || payload.worker_id != self.worker_id
-            || payload.yt_dlp_version != expected_yt_dlp_version
+            || payload.yt_dlp_version != expected
             || payload.python_version.is_empty()
         {
-            return Err(ResidentWorkerError::new(
-                "WORKER_HANDSHAKE_FAILURE",
+            return Err(herr(
                 "worker identity or runtime metadata did not match configuration",
             ));
         }
-
-        let ready = Frame::new(MessageType::Ready, STARTUP_REQUEST_ID, json!({}))
-            .map_err(|error| ResidentWorkerError::new("WORKER_HANDSHAKE_FAILURE", error))?;
-        write_frame(&mut self.stdin, &ready)
+        self.send_empty(MessageType::Ready, STARTUP_ID)
             .await
-            .map_err(|error| ResidentWorkerError::new("WORKER_HANDSHAKE_FAILURE", error))
+            .map_err(herr)
     }
 
-    async fn read_frame_or_diagnostic(
+    async fn send_empty(&mut self, msg: MessageType, request: &str) -> Result<(), ProtocolError> {
+        write_typed_frame(&mut self.stdin, msg, request, &serde_json::Map::new()).await
+    }
+
+    // Reads the next frame, racing stderr: any diagnostics byte is a failure.
+    async fn recv_typed<P: DeserializeOwned>(
         &mut self,
         error_code: &'static str,
-    ) -> Result<Option<Frame>, ResidentWorkerError> {
+    ) -> Result<Option<TypedFrame<P>>, ResidentWorkerError> {
         let mut diagnostic = [0_u8; 8192];
         tokio::select! {
             biased;
             result = self.stderr.read(&mut diagnostic) => {
-                let size = result
-                    .map_err(|error| ResidentWorkerError::new(error_code, error))?;
-                if size == 0 {
-                    return Err(ResidentWorkerError::new(
-                        error_code,
-                        "worker closed stderr before completing the protocol exchange",
-                    ));
-                }
+                let size = result.map_err(|error| err(error_code, error))?;
                 self.append_diagnostics(&diagnostic[..size]);
-                Err(ResidentWorkerError::new(
-                    error_code,
-                    "worker wrote diagnostics during the protocol exchange",
-                ))
+                let message = match size {
+                    0 => "worker closed stderr before completing the protocol exchange",
+                    _ => "worker wrote diagnostics during the protocol exchange",
+                };
+                Err(err(error_code, message))
             }
-            result = read_frame(&mut self.stdout) => {
-                result.map_err(|error| ResidentWorkerError::new(error_code, error))
+            result = read_typed_frame(&mut self.stdout) => {
+                result.map_err(|error| err(error_code, error))
             }
-        }
-    }
-
-    async fn capture_remaining_diagnostics(&mut self) -> std::io::Result<()> {
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let size = self.stderr.read(&mut buffer).await?;
-            if size == 0 {
-                return Ok(());
-            }
-            self.append_diagnostics(&buffer[..size]);
         }
     }
 
@@ -642,183 +460,64 @@ impl ResidentWorker {
     async fn terminate_preserving(&mut self, original: ResidentWorkerError) -> ResidentWorkerError {
         match self.terminate().await {
             Ok(()) => original,
-            Err(cleanup) => ResidentWorkerError::new(
-                "WORKER_TERMINATION_FAILURE",
-                format!("original failure: {original}; containment failure: {cleanup}"),
-            ),
+            Err(cleanup) => terr(format!(
+                "original failure: {original}; containment failure: {cleanup}"
+            )),
         }
     }
 
     async fn terminate(&mut self) -> Result<(), ResidentWorkerError> {
         #[cfg(unix)]
-        {
-            if let Err(error) = self.child.signal(nix::sys::signal::Signal::SIGTERM as i32) {
-                if error.raw_os_error() != Some(nix::errno::Errno::ESRCH as i32) {
-                    return Err(ResidentWorkerError::new(
-                        "WORKER_TERMINATION_FAILURE",
-                        error,
-                    ));
-                }
-            }
-            let graceful = timeout(SHUTDOWN_TIMEOUT, async {
-                self.child.inner_mut().wait().await?;
-                wait_for_group(self.pgid).await
-            })
-            .await;
-            if matches!(graceful, Ok(Ok(()))) {
-                return Ok(());
-            }
-        }
-
-        let kill = self.child.start_kill();
+        send_sigterm_ignoring_esrch(&mut *self.child).map_err(terr)?;
         #[cfg(unix)]
-        let kill = kill.or_else(|error| {
-            if error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        });
-        kill.map_err(|error| ResidentWorkerError::new("WORKER_TERMINATION_FAILURE", error))?;
-
+        if matches!(
+            timeout(SHUTDOWN_TIMEOUT, wait_reaped(&mut *self.child, self.pgid)).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+        start_kill_ignoring_esrch(&mut *self.child).map_err(terr)?;
+        // Wrapper wait is safe only after a successful kill or graceful exit.
         #[cfg(unix)]
-        {
-            timeout(REAP_TIMEOUT, async {
-                self.child.inner_mut().wait().await?;
-                wait_for_group(self.pgid).await
-            })
-            .await
-            .map_err(|error| {
-                ResidentWorkerError::new(
-                    "WORKER_TERMINATION_FAILURE",
-                    format!("worker process group was not reaped before deadline: {error}"),
-                )
-            })?
-            .map_err(|error| ResidentWorkerError::new("WORKER_TERMINATION_FAILURE", error))?;
-        }
-        #[cfg(windows)]
-        {
-            // Wrapper wait is safe only after TerminateJobObject succeeded.
-            timeout(REAP_TIMEOUT, self.child.wait())
-                .await
-                .map_err(|error| {
-                    ResidentWorkerError::new(
-                        "WORKER_TERMINATION_FAILURE",
-                        format!("worker job was not reaped before deadline: {error}"),
-                    )
-                })?
-                .map_err(|error| ResidentWorkerError::new("WORKER_TERMINATION_FAILURE", error))?;
-        }
-        Ok(())
+        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child, self.pgid)).await;
+        #[cfg(not(unix))]
+        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child)).await;
+        reaped
+            .map_err(|error| terr(format!("{REAP_WHAT}: {error}")))?
+            .map_err(|error| terr(format!("{REAP_WHAT}: {error}")))
     }
 }
 
-/// Per-request owned temporary directory. Mirrors the CLI supervisor: the
-/// controller creates the directory before dispatch and settle removes it on
-/// every settle path. The worker only borrows the directory for the request.
-struct RequestTemp {
-    dir: Option<tempfile::TempDir>,
-}
-
-impl RequestTemp {
-    fn new(parent: &Option<PathBuf>) -> Result<Self, ResidentWorkerError> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("ytdlp-worker-request-");
-        let dir = match parent {
-            Some(parent) => builder.tempdir_in(parent),
-            None => builder.tempdir(),
-        }
-        .map_err(|error| ResidentWorkerError::new("TEMP_FAILURE", error))?;
-        Ok(Self { dir: Some(dir) })
-    }
-
-    fn path(&self) -> &Path {
-        match &self.dir {
-            Some(dir) => dir.path(),
-            None => Path::new(""),
-        }
-    }
-
-    /// Remove the owned directory. A failed removal preserves the directory and
-    /// surfaces the error (with its path), exactly like the CLI supervisor's
-    /// close_temp.
-    fn settle(self) -> Option<ResidentWorkerError> {
-        let dir = self.dir?;
-        let path = dir.path().to_path_buf();
-        dir.close()
-            .map_err(|error| {
-                ResidentWorkerError::new(
-                    "TEMP_CLEANUP_FAILURE",
-                    format!("{}: {error}", path.display()),
-                )
-            })
-            .err()
-    }
-}
-
-fn cancellation_frame(request_id: &str) -> Result<Frame, crate::worker_protocol::ProtocolError> {
-    Frame::new(MessageType::Cancel, request_id, json!({}))
-}
-
-/// Strips Windows verbatim `\\?\` and `\\?\UNC\` prefixes from a temp path so
-/// the resident worker receives normal Win32 syntax, matching the CLI
-/// supervisor's `child_temp_path` (design.md section 4.4). Identity on other
-/// platforms.
+// Private delegate keeps the inline and property tests intact.
 fn normalize_child_temp_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        const VERBATIM: &str = r"\\?\";
-        const VERBATIM_UNC: &str = r"\\?\UNC\";
-        let text = path.as_os_str().to_string_lossy();
-        if let Some(rest) = text.strip_prefix(VERBATIM_UNC) {
-            PathBuf::from(format!(r"\\{rest}"))
-        } else if let Some(rest) = text.strip_prefix(VERBATIM) {
-            PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
+    crate::process::normalize_child_temp_path(path)
 }
 
-#[cfg(unix)]
-async fn wait_for_group(pgid: i32) -> std::io::Result<()> {
-    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
-
-    loop {
-        match killpg(Pid::from_raw(pgid), None) {
-            Err(Errno::ESRCH) => return Ok(()),
-            Err(error) => return Err(error.into()),
-            Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-}
-
-fn join_python_path(
-    entries: &[PathBuf],
-) -> Result<Option<std::ffi::OsString>, ResidentWorkerError> {
+fn join_python_path(entries: &[PathBuf]) -> Result<Option<OsString>, ResidentWorkerError> {
     if entries.is_empty() {
         return Ok(None);
     }
     std::env::join_paths(entries)
         .map(Some)
-        .map_err(|error| ResidentWorkerError::new("WORKER_CONFIG_FAILURE", error))
+        .map_err(|error| err("WORKER_CONFIG_FAILURE", error))
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::{cancellation_frame, normalize_child_temp_path};
-    use crate::worker_protocol::MessageType;
-    use serde_json::json;
+    use super::normalize_child_temp_path;
+    use crate::worker_protocol::{read_frame, write_typed_frame, MessageType};
+    use serde_json::{json, Map};
     use std::path::{Path, PathBuf};
 
-    #[test]
-    fn cancellation_uses_envelope_request_id_and_empty_payload() {
-        let frame = cancellation_frame("request-42").unwrap();
+    #[tokio::test]
+    async fn cancellation_uses_envelope_request_id_and_empty_payload() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            write_typed_frame(&mut client, MessageType::Cancel, "request-42", &Map::new()).await
+        });
+        let frame = read_frame(&mut server).await.unwrap().unwrap();
+        writer.await.unwrap().unwrap();
 
         assert_eq!(frame.message_type, MessageType::Cancel);
         assert_eq!(frame.request_id, "request-42");
