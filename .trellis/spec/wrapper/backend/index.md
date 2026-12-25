@@ -13,6 +13,7 @@ This package is the root Rust HTTP wrapper, not `third_party/yt-dlp`.
   verify execution/update routing in `tests/run_contract.rs`. Do not infer parsing
   success from a missing executable's HTTP 500 response.
 - Keep project code free of unsafe blocks; use safe library APIs.
+- Keep `proptest` strictly under `[dev-dependencies]`, configure `failure_persistence: None` on every Rust `proptest!` block (never commit `proptest-regressions/`), and keep Python property tests in `tests/test_ytdlp_worker.py` stdlib-only and deterministically seeded.
 - Use tracing for operational failures; never silently swallow cleanup failures.
 
 ## Quality Check

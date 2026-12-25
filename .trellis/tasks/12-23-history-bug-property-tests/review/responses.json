@@ -1,0 +1,113 @@
+{
+  "round": 2,
+  "scope_summary": "Round 2 closes all 5 blocking findings (F1-F5) from Code Reviewer Round 1 against updated BASE_COMMIT=85c6387 (design.md + approval.md + review/owner-decisions.md locked per owner approval): F1 and F3 yardsticks aligned to verified baseline b3e7adc with strict single-outcome assertions (zero production behavior changes); F2 warm-slot precondition + strict WORKER_TIMEOUT assertion; F4 real close_temp OS-blocked failure path without manual temp.keep(); F5 additive error:business fixture arg + interleaved PoolOp::DispatchBusinessError in stateful pool sequences. All 7 R1-R7 suites and 5 Windows verification gates pass with zero proptest-regressions/ files and LF-only encoding.",
+  "changes": [
+    {
+      "file": "Cargo.toml",
+      "intent": "Added proptest = \"1\" strictly under [dev-dependencies]; [dependencies] and lints untouched.",
+      "spec_clause": "design.md §2, §3.2, §5 [ASSUMPTION A4]"
+    },
+    {
+      "file": "Cargo.lock",
+      "intent": "Refreshed lockfile for proptest dev-dependency so --locked cargo gates pass offline.",
+      "spec_clause": "design.md §2, §5 [ASSUMPTION A4]"
+    },
+    {
+      "file": "tests/property_query_deserialization.rs",
+      "intent": "R1 proptest suites verifying RFC 3986 percent-encoded GET Query<RunRequest> matches POST JSON RunRequest across arbitrary args/timeout_seconds, and missing args or non-empty non-u64 timeouts fail with 400 BAD_REQUEST.",
+      "spec_clause": "design.md §4.1, §6"
+    },
+    {
+      "file": "src/supervisor.rs",
+      "intent": "Private limit: usize field on Drain<R> (Drain::new sets MAX_OUTPUT_BYTES, zero runtime branches) + #[cfg(test)] fn with_limit; inline #[cfg(test)] mod property_tests covering R2 bounded drain + 10 MiB real-cap boundary, R3 child_temp_path idempotence/Windows verbatim/UNC stripping, and R3 supervisor lifecycle stateful model. Round 2 (F4): TempCleanupFailure holds a real OS cleanup blocker (Windows share_mode(0) / Unix 0o555 subdir), invokes real close_temp(&mut resources), asserts TEMP_CLEANUP_FAILURE and !resources.finished, drops resources to close admission, asserts owned_path.exists() without pre-calling temp.keep(), and reclaims preserved dirs after final assertions.",
+      "spec_clause": "design.md §4.2, §4.3, §5 [ASSUMPTION A2]"
+    },
+    {
+      "file": "src/resident_worker.rs",
+      "intent": "Inline #[cfg(test)] mod property_tests verifying normalize_child_temp_path parity with supervisor::child_temp_path without widening visibility.",
+      "spec_clause": "design.md §4.3"
+    },
+    {
+      "file": "tests/property_worker_protocol.rs",
+      "intent": "5 R4 Part A proptest suites (128 cases, failure_persistence: None) using only public worker_protocol exports.",
+      "spec_clause": "design.md §4.4 Part A, §6"
+    },
+    {
+      "file": "tests/fixtures/resident_worker_runtime.py",
+      "intent": "Round 2 (F5): Added minimal additive error:business arg branch in run_default (lines 233-240) emitting a structured FIXTURE_FAILURE error frame and returning without retiring so DispatchBusinessError runs interleaved in ResidentWorkerPool stateful sequences.",
+      "spec_clause": "design.md §4.4 Part C; review/owner-decisions.md"
+    },
+    {
+      "file": "tests/property_worker_pool.rs",
+      "intent": "R4 Part C ResidentWorkerPool stateful operation-sequence model, business-error reuse proptest, and pure config-level replacement-failure test. Round 2 fixes: (F2) warms slot 0 when not Idle before DispatchTimeout and strictly asserts WORKER_TIMEOUT + retires == prev.retires + 1 (removed WORKER_POOL_SATURATED acceptance); (F3) removes Err(WORKER_CANCELLED) fallback on in-flight DispatchCancel and strictly asserts Ok(exit_code == -1), retires == prev.retires + 1, slots[0].state == Retired, and retired_reason == Some(\"WORKER_CANCELLED\"); (F5) adds PoolOp::DispatchBusinessError to PoolOp/any_op() asserting FIXTURE_FAILURE, unchanged retires, and slots[0].state == Idle interleaved in stateful sequences.",
+      "spec_clause": "design.md §4.4 Part C, §5 [ASSUMPTION A3]; review/owner-decisions.md"
+    },
+    {
+      "file": "tests/test_ytdlp_worker.py",
+      "intent": "Stdlib-only PropertyTests(unittest.TestCase) (200 deterministic seeded cases per property, SEED = 0x20261224, YTDLP_PROP_SEED override); worker/ytdlp_worker.py untouched.",
+      "spec_clause": "design.md §4.4 Part B, §5 [ASSUMPTION A1]"
+    },
+    {
+      "file": "src/runtime_installer.rs",
+      "intent": "Test-only Reply, ResetInjections, inject, and response inside #[cfg(test)] mod tests marked pub(super); inline #[cfg(test)] mod property_tests covering all 5 R5 properties and both R6 properties. Per owner-decisions.md (F1) and amended design.md §4.5 #2, missing binary artifact strictly asserts baseline RuntimeErrorCode::ResolveFailure from plan.artifact(ArtifactKind::Binary)? (src/runtime_installer.rs:633).",
+      "spec_clause": "design.md §4.5, §4.6; review/owner-decisions.md"
+    },
+    {
+      "file": "src/executor.rs",
+      "intent": "Inline #[cfg(test)] mod property_tests (8 properties, failure_persistence: None) covering R7 reject_denied_args, update_requested, and parse_denied_args.",
+      "spec_clause": "design.md §4.7"
+    }
+  ],
+  "test_notes": "All 5 Windows verification gates re-run after Round 2 fixes: cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo test --locked, python -m unittest tests.test_ytdlp_worker -v, and python scripts/ci.py script-tests. Zero CRLF line endings, UTF-8 without BOM on JSON, zero proptest-regressions/ artifacts.",
+  "finding_responses": [
+    {
+      "finding_id": "F1",
+      "disposition": "SPEC_CONFLICT",
+      "resolution": "Owner ruled Option 1 (review/owner-decisions.md, locked in BASE_COMMIT=85c6387): Child 2 makes zero production behavior changes. Amended design.md §4.5 #2 to specify Err(RuntimeErrorCode::ResolveFailure) for missing binary artifact matching baseline plan.artifact(ArtifactKind::Binary)? at src/runtime_installer.rs:633, while retaining Err(RuntimeErrorCode::ConfigInvalid) for all other 9 schema-2 violations. Property assertion at src/runtime_installer.rs:3498-3499 strictly enforces ResolveFailure.",
+      "evidence": [
+        ".trellis/tasks/12-23-history-bug-property-tests/review/owner-decisions.md",
+        ".trellis/tasks/12-23-history-bug-property-tests/design.md (§4.5 #2)",
+        "src/runtime_installer.rs:633",
+        "src/runtime_installer.rs:3498-3503"
+      ]
+    },
+    {
+      "finding_id": "F2",
+      "disposition": "ACCEPTED",
+      "resolution": "Removed WORKER_POOL_SATURATED acceptance in tests/property_worker_pool.rs. Before DispatchTimeout when !shut_down, if slots[0].state != SlotState::Idle a generous-deadline probe establishes the warm-slot precondition and refreshes prev via check_health; DispatchTimeout then strictly asserts Err(\"WORKER_TIMEOUT\") and pool.health().retires == prev.retires + 1.",
+      "evidence": [
+        "tests/property_worker_pool.rs:280-318"
+      ]
+    },
+    {
+      "finding_id": "F3",
+      "disposition": "SPEC_CONFLICT",
+      "resolution": "Owner ruled Option 1 (review/owner-decisions.md, locked in BASE_COMMIT=85c6387): in-flight cancellation returning Ok(RunResponse { exit_code: -1, .. }) + retiring with WORKER_CANCELLED is Child 1's owner-approved CLI-parity contract (src/resident_worker.rs:351-377, src/resident_worker_pool.rs:634-649). Amended design.md §4.4 Part C accordingly, and tightened tests/property_worker_pool.rs:355-371 to remove the permissive Err(\"WORKER_CANCELLED\") fallback and strictly assert Ok(exit_code == -1), retires == prev.retires + 1, slots[0].state == SlotState::Retired, and slots[0].retired_reason == Some(\"WORKER_CANCELLED\").",
+      "evidence": [
+        ".trellis/tasks/12-23-history-bug-property-tests/review/owner-decisions.md",
+        ".trellis/tasks/12-23-history-bug-property-tests/design.md (§4.4 Part C)",
+        "src/resident_worker.rs:351-377",
+        "src/resident_worker_pool.rs:634-649",
+        "tests/property_worker_pool.rs:355-371"
+      ]
+    },
+    {
+      "finding_id": "F4",
+      "disposition": "ACCEPTED",
+      "resolution": "Replaced manual temp.take()/keep() bypass in src/supervisor.rs TempCleanupFailure with real OS-level cleanup blockers while Resources owns TempDir (Windows OpenOptionsExt::share_mode(0) lock file; Unix 0o555 locked subdir). Drives real close_temp(&mut resources), asserts Err(TEMP_CLEANUP_FAILURE) and !resources.finished, drops resources to close admission, asserts owned_path.exists() without pre-calling temp.keep(), and releases blockers / reclaims preserved dirs only after final lifecycle assertions.",
+      "evidence": [
+        "src/supervisor.rs:728-812"
+      ]
+    },
+    {
+      "finding_id": "F5",
+      "disposition": "ACCEPTED",
+      "resolution": "Added minimal additive error:business branch in tests/fixtures/resident_worker_runtime.py (run_default, lines 233-240) returning a structured FIXTURE_FAILURE error frame without retiring, and added PoolOp::DispatchBusinessError to PoolOp and any_op() in tests/property_worker_pool.rs (lines 51, 61, 374-400) asserting Err(\"FIXTURE_FAILURE\"), unchanged retires, and slots[0].state == SlotState::Idle interleaved with crash, timeout, cancel, and shutdown.",
+      "evidence": [
+        "tests/fixtures/resident_worker_runtime.py:233-240",
+        "tests/property_worker_pool.rs:46-64",
+        "tests/property_worker_pool.rs:374-400"
+      ]
+    }
+  ]
+}

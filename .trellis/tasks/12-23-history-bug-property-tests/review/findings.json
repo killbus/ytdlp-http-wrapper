@@ -1,0 +1,71 @@
+{
+  "done": true,
+  "verdict": "PASS",
+  "round": 2,
+  "system_context": {
+    "production_entries": [
+      "src/routes.rs:99 (GET /run Query<RunRequest> -> executor::execute), src/routes.rs:106 (POST /run Json<RunRequest> -> executor::execute)",
+      "src/executor.rs:108 (request validation, denied-argument enforcement, update routing, backend dispatch)",
+      "src/main.rs:284 (persisted_config + ensure_runtime), src/main.rs:299 (backend construction/start before admission)",
+      "src/supervisor.rs:160 (CLI supervision entry), src/resident_worker_pool.rs:337 (resident dispatch entry)",
+      "src/resident_worker.rs:590 (worker handshake), src/runtime_installer.rs:204 (runtime installation entry)"
+    ],
+    "upstream_callers": [
+      "src/routes.rs:99 -> src/executor.rs:108",
+      "src/routes.rs:106 -> src/executor.rs:108",
+      "src/executor.rs:193 -> src/supervisor.rs:160",
+      "src/executor.rs:206 -> src/backend.rs:294 -> src/resident_worker_pool.rs:337",
+      "src/main.rs:284 -> src/runtime_installer.rs:204 -> src/runtime_installer.rs:244"
+    ],
+    "downstream_dependencies": [
+      "src/supervisor.rs:84 (Drain<R>) -> src/supervisor.rs:112 (finish), src/supervisor.rs:229 (tempfile/process-wrap/AppState)",
+      "src/resident_worker_pool.rs:500 -> src/resident_worker.rs:214 -> src/resident_worker.rs:619 -> src/worker_protocol.rs:152",
+      "src/runtime_installer.rs:558 (plan parsing), src/runtime_installer.rs:702 (SHA2-256SUMS parsing), src/runtime_installer.rs:1504 (curl transfer)",
+      "tests/fixtures/resident_worker_runtime.py:215 (default run scenario) -> worker/ytdlp_worker.py:54 (read_frame), worker/ytdlp_worker.py:94 (write_frame)"
+    ],
+    "module_and_spec_responsibility": "The wrapper owns the /run contract, CLI process lifecycle, resident worker pool, and immutable runtime installation; backend guidelines require direct query assertions, fail-closed DENIED_ARGS/update routing, bounded 10 MiB draining, cleanup/admission invariants, and checksum/secret handling (.trellis/spec/wrapper/backend/index.md:1, process-lifecycle.md:1, dependency-sources.md:1)."
+  },
+  "spec_conformance_summary": "Round 2 prechecks pass against BASE_COMMIT=85c6387: design.md matches approval SHA-256 B8711979AB7155115950CE0906AE3CE64B06B2F7DFE64E45627925487CB7C9AE, review/blocked.md and review/spec-gap.md are absent, and git diff --name-only 85c6387 touches no .trellis/spec, prd.md, design.md, or other frozen artifact. F1 and F3 are resolved by the owner-approved amended design and now have strict single-outcome assertions; F2, F4, and F5 are accepted and verified against their amended clauses. No new production behavior, dependency edge, forbidden file, or review blocker was introduced.",
+  "test_assertion_review": "All five prior assertion defects are closed: F1 asserts the amended ResolveFailure outcome for a missing binary artifact while retaining ConfigInvalid for the other schema-2 violations; F2 warms slot 0 and requires WORKER_TIMEOUT plus one retirement; F3 requires Ok(exit_code=-1), one retirement, Retired state, and WORKER_CANCELLED reason; F4 drives real close_temp into an OS cleanup failure and asserts TEMP_CLEANUP_FAILURE, !finished, preserved ownership/path, and admission closure without pre-calling keep(); F5 includes DispatchBusinessError in the generated sequence and asserts FIXTURE_FAILURE, unchanged retires, and Idle reuse. No pre-existing assertion was deleted or relaxed. Existing failure_persistence: None configurations remain in place, and the changed-file set contains no proptest-regressions artifact.",
+  "blocking_findings": [],
+  "resolved_previous": [
+    {
+      "id": "F1",
+      "disposition": "SPEC_CONFLICT",
+      "status": "RESOLVED",
+      "adjudication": "Owner amended design.md §4.5 #2 to the verified baseline ResolveFailure outcome; src/runtime_installer.rs:3498-3499 now strictly enforces that single code."
+    },
+    {
+      "id": "F2",
+      "disposition": "ACCEPTED",
+      "status": "RESOLVED",
+      "adjudication": "tests/property_worker_pool.rs:280-318 establishes the warm-slot precondition and strictly requires WORKER_TIMEOUT plus retires == prev.retires + 1; saturated acceptance is removed."
+    },
+    {
+      "id": "F3",
+      "disposition": "SPEC_CONFLICT",
+      "status": "RESOLVED",
+      "adjudication": "Owner amended design.md §4.4 Part C to the Child 1 CLI-parity contract; tests/property_worker_pool.rs:355-371 now requires Ok(exit_code=-1), one retirement, Retired state, and retired_reason WORKER_CANCELLED."
+    },
+    {
+      "id": "F4",
+      "disposition": "ACCEPTED",
+      "status": "RESOLVED",
+      "adjudication": "src/supervisor.rs:728-812 now induces a real Windows/Unix OS cleanup blocker, calls close_temp while Resources still owns TempDir, and verifies TEMP_CLEANUP_FAILURE, !finished, preserved path, admission closure, and post-assertion cleanup without manual keep()."
+    },
+    {
+      "id": "F5",
+      "disposition": "ACCEPTED",
+      "status": "RESOLVED",
+      "adjudication": "tests/fixtures/resident_worker_runtime.py:233-240 emits structured FIXTURE_FAILURE for error:business; tests/property_worker_pool.rs:46-64 and 374-400 interleave DispatchBusinessError and assert no retirement plus Idle reuse."
+    }
+  ],
+  "withdrawn": [],
+  "follow_ups": [],
+  "discarded_count": {
+    "unreachable": 0,
+    "out_of_scope": 0,
+    "no_clause": 0
+  },
+  "escalation_reason": ""
+}
