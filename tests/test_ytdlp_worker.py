@@ -978,5 +978,882 @@ class PropertyTests(unittest.TestCase):
                     shutil.rmtree(request_dir, True)
 
 
+# ---------------------------------------------------------------------------
+# Resident worker extraction latency optimizations (12-26 design.md §4, §7):
+# deterministic, dependency-free unit tests covering _LruCache and AC1-AC5.
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_yt_dlp_tree():
+    """Build a self-contained synthetic yt_dlp module hierarchy matching the
+    upstream attributes inspected by worker/ytdlp_worker.py hooks."""
+    yt_dlp = types.ModuleType("fake_yt_dlp")
+    yt_dlp.version = types.SimpleNamespace(__version__="2026.12.12")
+
+    # Cache
+    cache_mod = types.ModuleType("fake_yt_dlp.cache")
+
+    class FakeCache:
+        def __init__(self):
+            self.disk_loads = []
+            self.disk_stores = []
+            self.disk = {}
+
+        def load(self, section, key, dtype="json", default=None, *, min_ver=None):
+            self.disk_loads.append((section, key))
+            return self.disk.get((section, key), default)
+
+        def store(self, section, key, data, dtype="json"):
+            self.disk_stores.append((section, key, data))
+            self.disk[(section, key)] = data
+
+    cache_mod.Cache = FakeCache
+    yt_dlp.cache = cache_mod
+
+    # EJSBaseJCP
+    extractor_mod = types.ModuleType("fake_yt_dlp.extractor")
+    youtube_mod = types.ModuleType("fake_yt_dlp.extractor.youtube")
+    jsc_mod = types.ModuleType("fake_yt_dlp.extractor.youtube.jsc")
+    builtin_mod = types.ModuleType("fake_yt_dlp.extractor.youtube.jsc._builtin")
+    ejs_mod = types.ModuleType("fake_yt_dlp.extractor.youtube.jsc._builtin.ejs")
+
+    class FakeEJSBaseJCP:
+        _CACHE_SECTION = "challenge-solver"
+        _ENABLE_PREPROCESSED_PLAYER_CACHE = False
+        _SCRIPT_VERSION = "0.9.0"
+        _REPOSITORY = "yt-dlp/ejs"
+
+        def __init__(self, cache, solver_fn=None, *, is_dev=False):
+            self.ie = types.SimpleNamespace(cache=cache)
+            self.is_dev = is_dev
+            self.get_player_calls = []
+            self.solve_calls = []
+            self._solver_fn = solver_fn
+
+        def _get_player(self, video_id, player_url):
+            self.get_player_calls.append((video_id, player_url))
+            return f"raw-player:{player_url}"
+
+        def _real_bulk_solve(self, requests):
+            grouped = {}
+            for req in requests:
+                grouped.setdefault(req.input.player_url, []).append(req)
+            for player_url, group in grouped.items():
+                player = None
+                if self._ENABLE_PREPROCESSED_PLAYER_CACHE:
+                    player = self.ie.cache.load(self._CACHE_SECTION, f"player:{player_url}")
+                if player:
+                    cached = True
+                else:
+                    cached = False
+                    player = self._get_player(group[0].video_id, player_url)
+                self.solve_calls.append((player_url, cached, player))
+                if self._solver_fn is not None:
+                    out = self._solver_fn(player_url, cached, player, group)
+                else:
+                    out = {
+                        "preprocessed_player": f"pre:{player_url}",
+                        "responses": [
+                            types.SimpleNamespace(
+                                request=req, response=f"ok:{cached}:{player}", error=None
+                            )
+                            for req in group
+                        ],
+                    }
+                if self._ENABLE_PREPROCESSED_PLAYER_CACHE and out.get("preprocessed_player"):
+                    self.ie.cache.store(
+                        self._CACHE_SECTION, f"player:{player_url}", out["preprocessed_player"]
+                    )
+                for resp in out["responses"]:
+                    yield resp
+
+    ejs_mod.EJSBaseJCP = FakeEJSBaseJCP
+    builtin_mod.ejs = ejs_mod
+    jsc_mod._builtin = builtin_mod
+    youtube_mod.jsc = jsc_mod
+
+    # YoutubeIE
+    video_mod = types.ModuleType("fake_yt_dlp.extractor.youtube._video")
+
+    class FakeYoutubeIE:
+        def __init__(self, downloader):
+            self._downloader = downloader
+            self._player_cache = {}
+            self.orig_player_loads = []
+            self.orig_player_stores = []
+            self.ytcfg_fetches = []
+
+        @staticmethod
+        def _player_js_cache_key(player_url):
+            return player_url.rsplit("/", 1)[-1]
+
+        def _load_player_data_from_cache(self, name, player_url, *cache_keys, use_disk_cache=False):
+            self.orig_player_loads.append((name, player_url, cache_keys, use_disk_cache))
+            cache_id = (f"youtube-{name}", self._player_js_cache_key(player_url), *map(str, cache_keys))
+            return self._player_cache.get(cache_id)
+
+        def _store_player_data_to_cache(self, data, name, player_url, *cache_keys, use_disk_cache=False):
+            self.orig_player_stores.append((name, player_url, cache_keys, use_disk_cache))
+            cache_id = (f"youtube-{name}", self._player_js_cache_key(player_url), *map(str, cache_keys))
+            if cache_id not in self._player_cache:
+                self._player_cache[cache_id] = data
+
+        def _download_ytcfg(self, client, video_id):
+            self.ytcfg_fetches.append((client, video_id))
+            return {
+                "client": client,
+                "seq": len(self.ytcfg_fetches),
+                "nested": {"visitor": f"v-{len(self.ytcfg_fetches)}"},
+            }
+
+    video_mod.YoutubeIE = FakeYoutubeIE
+    youtube_mod._video = video_mod
+    extractor_mod.youtube = youtube_mod
+    yt_dlp.extractor = extractor_mod
+
+    # RequestsRH / adapter pooling
+    networking_mod = types.ModuleType("fake_yt_dlp.networking")
+    requests_rh_mod = types.ModuleType("fake_yt_dlp.networking._requests")
+
+    class FakeHTTPAdapter:
+        def __init__(self, ssl_context=None, source_address=None, max_retries=None):
+            self.ssl_context = ssl_context
+            self.source_address = source_address
+            self.max_retries = max_retries
+            self.closed_count = 0
+
+        def close(self):
+            self.closed_count += 1
+
+    class FakeSession:
+        def __init__(self):
+            self.adapters = {}
+            self.headers = {}
+            self.cookies = None
+            self.trust_env = True
+
+        def mount(self, prefix, adapter):
+            self.adapters[prefix] = adapter
+
+        def close(self):
+            for adapter in self.adapters.values():
+                adapter.close()
+
+    class FakeRequestsRH:
+        def __init__(
+            self,
+            *,
+            verify=True,
+            prefer_system_certs=False,
+            legacy_ssl_support=False,
+            source_address=None,
+            proxies=None,
+            verbose=False,
+            client_cert=None,
+        ):
+            self.verify = verify
+            self.prefer_system_certs = prefer_system_certs
+            self.legacy_ssl_support = legacy_ssl_support
+            self.source_address = source_address
+            self.proxies = proxies or {}
+            self.verbose = verbose
+            self._client_cert = client_cert or {}
+            self.ssl_context_builds = 0
+            self.orig_create_calls = 0
+
+        def _make_sslcontext(self, legacy_ssl_support=None):
+            self.ssl_context_builds += 1
+            return ("ssl", self.verify, self.prefer_system_certs, legacy_ssl_support)
+
+        def _create_instance(self, cookiejar, legacy_ssl_support=None):
+            self.orig_create_calls += 1
+            session = FakeSession()
+            adapter = FakeHTTPAdapter(
+                ssl_context=self._make_sslcontext(legacy_ssl_support=legacy_ssl_support),
+                source_address=self.source_address,
+                max_retries=False,
+            )
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            session.cookies = cookiejar
+            session.trust_env = False
+            return session
+
+    requests_rh_mod.RequestsRH = FakeRequestsRH
+    requests_rh_mod.RequestsHTTPAdapter = FakeHTTPAdapter
+    requests_rh_mod.RequestsSession = FakeSession
+    requests_rh_mod.requests = types.SimpleNamespace(
+        models=types.SimpleNamespace(CaseInsensitiveDict=dict)
+    )
+    requests_rh_mod.urllib3 = types.SimpleNamespace(
+        util=types.SimpleNamespace(retry=types.SimpleNamespace(Retry=lambda flag: ("retry", flag)))
+    )
+    networking_mod._requests = requests_rh_mod
+    yt_dlp.networking = networking_mod
+
+    # JsRuntime
+    utils_mod = types.ModuleType("fake_yt_dlp.utils")
+    jsruntime_mod = types.ModuleType("fake_yt_dlp.utils._jsruntime")
+
+    class FakeDenoJsRuntime:
+        probe_calls = 0
+        next_info_factory = None
+
+        def __init__(self, path=None):
+            self._path = path
+
+        def _info(self):
+            type(self).probe_calls += 1
+            if type(self).next_info_factory is not None:
+                return type(self).next_info_factory(self)
+            return types.SimpleNamespace(name="deno", path=self._path, version="2.9.10")
+
+    jsruntime_mod.DenoJsRuntime = FakeDenoJsRuntime
+    utils_mod._jsruntime = jsruntime_mod
+    yt_dlp.utils = utils_mod
+
+    # YoutubeDL + parse_options
+    class FakeUnsupportedIE:
+        pass
+
+    class FakeIEAlpha:
+        pass
+
+    class FakeIEBeta:
+        pass
+
+    class FakeYoutubeDL:
+        orig_add_default_calls = 0
+        download_hook = None
+
+        def __init__(self, options):
+            self.params = dict(options)
+            self.proxies = dict(options.get("_proxies") or {})
+            self.cookiejar = list(options.get("_cookies") or [])
+            self._ies = {}
+            self._ies_instances = {}
+            self.debug_messages = []
+            self.add_default_info_extractors()
+
+        def write_debug(self, message):
+            self.debug_messages.append(message)
+
+        def add_info_extractor(self, ie):
+            key = type(ie).__name__ if not isinstance(ie, type) else ie.__name__
+            self._ies[key] = ie
+            if not isinstance(ie, type):
+                self._ies_instances[key] = ie
+
+        def add_default_info_extractors(self):
+            type(self).orig_add_default_calls += 1
+            allowed = self.params.get("allowed_extractors", ["default"])
+            if allowed == ["default"]:
+                self._ies["Alpha"] = FakeIEAlpha
+                self._ies["Beta"] = FakeIEBeta
+                self.add_info_extractor(FakeUnsupportedIE())
+            else:
+                self._ies["CustomOnly"] = FakeIEAlpha
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def download(self, urls):
+            if type(self).download_hook is not None:
+                return type(self).download_hook(self, urls)
+            return 0
+
+    def parse_options(args):
+        opts = {}
+        urls = []
+        for arg in args:
+            if arg == "--no-cache-dir":
+                opts["cachedir"] = False
+            elif arg == "--rm-cache-dir":
+                opts["rm_cachedir"] = True
+            else:
+                urls.append(arg)
+        return types.SimpleNamespace(ydl_opts=opts, urls=urls)
+
+    yt_dlp.YoutubeDL = FakeYoutubeDL
+    yt_dlp.parse_options = parse_options
+    yt_dlp._FakeUnsupportedIE = FakeUnsupportedIE
+    return yt_dlp
+
+
+def _make_runtime(fake_yt_dlp):
+    with mock.patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp}):
+        return ytdlp_worker.YtDlpRuntime()
+
+
+class LruCacheTests(unittest.TestCase):
+    def test_lru_eviction_order_replace_pop_clear_and_evict_callback(self):
+        evicted = []
+        cache = ytdlp_worker._LruCache(max_entries=2, on_evict=evicted.append)
+        v1, v2, v3, v2b = object(), object(), object(), object()
+        cache.put("a", v1)
+        cache.put("b", v2)
+        # Touch 'a' so 'b' becomes LRU
+        self.assertEqual(cache.get("a"), (True, v1))
+        cache.put("c", v3)
+        self.assertEqual(evicted, [v2])
+        self.assertEqual(cache.get("b"), (False, None))
+
+        # Replacing same object does not evict; replacing different object does
+        cache.put("c", v3)
+        self.assertEqual(evicted, [v2])
+        cache.put("c", v2b)
+        self.assertEqual(evicted, [v2, v3])
+
+        self.assertTrue(cache.pop("a"))
+        self.assertFalse(cache.pop("missing"))
+        self.assertEqual(evicted, [v2, v3, v1])
+
+        cache.clear()
+        self.assertEqual(evicted, [v2, v3, v1, v2b])
+
+    def test_absolute_and_idle_ttl_with_injectable_clock_and_error_suppression(self):
+        now = [100.0]
+        evicted = []
+
+        def flaky_evict(val):
+            evicted.append(val)
+            raise RuntimeError("evict boom")
+
+        abs_cache = ytdlp_worker._LruCache(
+            max_entries=4, ttl_seconds=10.0, ttl_mode="absolute",
+            on_evict=flaky_evict, clock=lambda: now[0],
+        )
+        abs_cache.put("k", "v-abs")
+        now[0] = 108.0
+        self.assertEqual(abs_cache.get("k"), (True, "v-abs"))
+        # Absolute TTL does not extend on get
+        now[0] = 110.1
+        self.assertEqual(abs_cache.get("k"), (False, None))
+        self.assertEqual(evicted, ["v-abs"])
+
+        idle_cache = ytdlp_worker._LruCache(
+            max_entries=4, ttl_seconds=10.0, ttl_mode="idle",
+            on_evict=flaky_evict, clock=lambda: now[0],
+        )
+        now[0] = 200.0
+        idle_cache.put("k", "v-idle")
+        now[0] = 208.0
+        self.assertEqual(idle_cache.get("k"), (True, "v-idle"))
+        # Idle TTL extended to 208 + 10 = 218
+        now[0] = 216.0
+        self.assertEqual(idle_cache.get("k"), (True, "v-idle"))
+        now[0] = 226.1
+        self.assertEqual(idle_cache.get("k"), (False, None))
+        self.assertEqual(evicted, ["v-abs", "v-idle"])
+
+
+class PlayerArtifactCacheTests(unittest.TestCase):
+    """AC1: preprocessed_player, sts, and sigfuncs caching & self-healing."""
+
+    def test_preprocessed_player_hit_no_disk_write_and_size_cap(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        disk_cache = fake.cache.Cache()
+        req = types.SimpleNamespace(
+            video_id="vid1", input=types.SimpleNamespace(player_url="/s/player/abc12345/base.js")
+        )
+        jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(disk_cache)
+
+        def run_solve(ydl, urls):
+            results = list(jcp._real_bulk_solve([req]))
+            sys.stdout.write(results[0].response)
+            return 0
+
+        fake.YoutubeDL.download_hook = run_solve
+        r1 = runtime.execute(["https://youtu.be/vid1"])
+        r2 = runtime.execute(["https://youtu.be/vid2"])
+
+        self.assertEqual(r1.exit_code, 0)
+        self.assertEqual(r2.exit_code, 0)
+        self.assertEqual(r1.stdout, "ok:False:raw-player:/s/player/abc12345/base.js")
+        self.assertEqual(r2.stdout, "ok:True:pre:/s/player/abc12345/base.js")
+        self.assertEqual(len(jcp.get_player_calls), 1)
+        self.assertEqual(disk_cache.disk_loads, [])
+        self.assertEqual(disk_cache.disk_stores, [])
+        # Class attribute must remain untouched
+        self.assertFalse(fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE)
+
+        # Large real-world preprocessed player (e.g. 5 MiB astring output for
+        # classic TV players) must fit inside the 16 MiB cap and hit on reuse.
+        self.assertEqual(ytdlp_worker.MAX_PREPROCESSED_PLAYER_BYTES, 16 * 1024 * 1024)
+        large_req = types.SimpleNamespace(
+            video_id="vid3a", input=types.SimpleNamespace(player_url="/s/player/e03ac44d/tcl.js")
+        )
+        large_payload = "y" * (5 * 1024 * 1024)
+        large_jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(
+            disk_cache,
+            solver_fn=lambda url, cached, player, group: {
+                "preprocessed_player": large_payload,
+                "responses": [
+                    types.SimpleNamespace(request=group[0], response=f"large:{cached}:{len(player)}", error=None)
+                ],
+            },
+        )
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            sys.stdout.write(list(large_jcp._real_bulk_solve([large_req]))[0].response) and 0
+        )
+        l1 = runtime.execute(["u1"])
+        l2 = runtime.execute(["u2"])
+        self.assertEqual(l1.stdout, f"large:False:{len('raw-player:/s/player/e03ac44d/tcl.js')}")
+        self.assertEqual(l2.stdout, f"large:True:{len(large_payload)}")
+        self.assertEqual(len(large_jcp.get_player_calls), 1)
+        self.assertEqual(disk_cache.disk_stores, [])
+
+        # Oversized preprocessed player (> 16 MiB) must not be cached or written to disk
+        big_req = types.SimpleNamespace(
+            video_id="vid3", input=types.SimpleNamespace(player_url="/s/player/deadbeef/big.js")
+        )
+        big_jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(
+            disk_cache,
+            solver_fn=lambda url, cached, player, group: {
+                "preprocessed_player": "x" * (ytdlp_worker.MAX_PREPROCESSED_PLAYER_BYTES + 1),
+                "responses": [
+                    types.SimpleNamespace(request=group[0], response=f"big:{cached}", error=None)
+                ],
+            },
+        )
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            sys.stdout.write(list(big_jcp._real_bulk_solve([big_req]))[0].response) and 0
+        )
+        b1 = runtime.execute(["u1"])
+        b2 = runtime.execute(["u2"])
+        self.assertEqual(b1.stdout, "big:False")
+        self.assertEqual(b2.stdout, "big:False")
+        self.assertEqual(len(big_jcp.get_player_calls), 2)
+        self.assertEqual(disk_cache.disk_stores, [])
+
+    def test_preprocessed_player_self_heals_on_exception_and_error_response(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        disk_cache = fake.cache.Cache()
+        req = types.SimpleNamespace(
+            video_id="vid1", input=types.SimpleNamespace(player_url="/s/player/1111aaaa/base.js")
+        )
+
+        # Case 1: exception on cached hit -> evict and single uncached retry succeeds
+        def fail_on_cached_exc(url, cached, player, group):
+            if cached:
+                raise RuntimeError("stale preprocessed player")
+            return {
+                "preprocessed_player": f"fresh:{len(jcp_exc.get_player_calls)}",
+                "responses": [
+                    types.SimpleNamespace(request=group[0], response=f"healed:{cached}", error=None)
+                ],
+            }
+
+        jcp_exc = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(disk_cache, solver_fn=fail_on_cached_exc)
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            sys.stdout.write(list(jcp_exc._real_bulk_solve([req]))[0].response) and 0
+        )
+        r1 = runtime.execute(["u1"])
+        r2 = runtime.execute(["u2"])
+        self.assertEqual(r1.stdout, "healed:False")
+        self.assertEqual(r2.stdout, "healed:False")
+        # Request 1: 1 download; Request 2: cached hit threw -> evicted -> 1 retry download
+        self.assertEqual(len(jcp_exc.get_player_calls), 2)
+        self.assertEqual([c[1] for c in jcp_exc.solve_calls], [False, True, False])
+
+        # Case 2: per-request error response on cached hit -> evict and retry succeeds
+        req2 = types.SimpleNamespace(
+            video_id="vid2", input=types.SimpleNamespace(player_url="/s/player/2222bbbb/base.js")
+        )
+
+        def fail_on_cached_resp(url, cached, player, group):
+            if cached:
+                return {
+                    "responses": [
+                        types.SimpleNamespace(request=group[0], response=None, error=RuntimeError("bad n"))
+                    ]
+                }
+            return {
+                "preprocessed_player": "fresh-2",
+                "responses": [
+                    types.SimpleNamespace(request=group[0], response="resp-healed", error=None)
+                ],
+            }
+
+        jcp_resp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(disk_cache, solver_fn=fail_on_cached_resp)
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            sys.stdout.write(list(jcp_resp._real_bulk_solve([req2]))[0].response) and 0
+        )
+        runtime.execute(["u1"])
+        r2 = runtime.execute(["u2"])
+        self.assertEqual(r2.stdout, "resp-healed")
+        self.assertEqual(len(jcp_resp.get_player_calls), 2)
+        self.assertEqual([c[1] for c in jcp_resp.solve_calls], [False, True, False])
+
+        # is_dev=True bypasses preprocessed cache completely
+        dev_jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(disk_cache, is_dev=True)
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            sys.stdout.write(list(dev_jcp._real_bulk_solve([req2]))[0].response) and 0
+        )
+        runtime.execute(["u3"])
+        self.assertEqual(len(dev_jcp.get_player_calls), 1)
+
+    def test_sts_and_sigfuncs_cache_hit_and_copy_isolation(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        player_url = "/s/player/e03ac44d/base.js"
+        observed = []
+
+        def run_req(ydl, urls):
+            ie = fake.extractor.youtube._video.YoutubeIE(ydl)
+            sts = ie._load_player_data_from_cache("sts", player_url)
+            if sts is None:
+                ie._store_player_data_to_cache(20123, "sts", player_url)
+                sts = 20123
+            sig = ie._load_player_data_from_cache("sigfuncs", player_url, 42, use_disk_cache=True)
+            if sig is None:
+                ie._store_player_data_to_cache([1, 2, 3], "sigfuncs", player_url, 42, use_disk_cache=True)
+                sig = [1, 2, 3]
+            else:
+                # Mutate returned list to prove cached copy is isolated
+                sig.append(999)
+            n_val = ie._load_player_data_from_cache("n", player_url, "chal1")
+            if n_val is None:
+                ie._store_player_data_to_cache("solved", "n", player_url, "chal1")
+            observed.append((sts, list(sig), len(ie.orig_player_loads), n_val))
+            return 0
+
+        fake.YoutubeDL.download_hook = run_req
+        runtime.execute(["u1"])
+        runtime.execute(["u2"])
+        runtime.execute(["u3"])
+
+        # Req 1 missed all 3; Req 2 & 3 hit sts and sigfuncs (only 'n' called orig load)
+        self.assertEqual(observed[0], (20123, [1, 2, 3], 3, None))
+        self.assertEqual(observed[1], (20123, [1, 2, 3, 999], 1, None))
+        self.assertEqual(observed[2], (20123, [1, 2, 3, 999], 1, None))
+
+
+class ZeroAuthCacheInvariantTests(unittest.TestCase):
+    """Verify auth/cookie-coupled client configs (_download_ytcfg) are never cached."""
+
+    def test_download_ytcfg_is_unpatched_and_never_cached(self):
+        fake = _make_fake_yt_dlp_tree()
+        orig_download_ytcfg = fake.extractor.youtube._video.YoutubeIE._download_ytcfg
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+
+        self.assertIs(fake.extractor.youtube._video.YoutubeIE._download_ytcfg, orig_download_ytcfg)
+        self.assertFalse(getattr(orig_download_ytcfg, "_ytdlp_worker_patched", False))
+
+        fetches = [0]
+
+        def run_req(ydl, urls):
+            ie = fake.extractor.youtube._video.YoutubeIE(ydl)
+            ie._download_ytcfg("tv_downgraded", urls[0])
+            fetches[0] += len(ie.ytcfg_fetches)
+            return 0
+
+        fake.YoutubeDL.download_hook = run_req
+        runtime.execute(["v1"])
+        runtime.execute(["v2"])
+        self.assertEqual(fetches[0], 2)
+
+
+class HttpAdapterPoolTests(unittest.TestCase):
+    """AC3: transport-only adapter pooling, isolation, TTL, eviction, shutdown."""
+
+    def test_adapter_reuse_isolation_bypass_eviction_and_shutdown(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        now = [500.0]
+        runtime._cache_state.http_adapters._clock = lambda: now[0]
+
+        rh_kwargs = [{}]
+        next_exit = [0]
+        observed = []
+
+        def run_req(ydl, urls):
+            rh = fake.networking._requests.RequestsRH(**rh_kwargs[0])
+            jar = object()
+            session = rh._create_instance(cookiejar=jar)
+            adapter = session.adapters["https://"]
+            session.close()
+            observed.append((session, jar, adapter, rh.ssl_context_builds, rh.orig_create_calls))
+            return next_exit[0]
+
+        fake.YoutubeDL.download_hook = run_req
+
+        # 1 & 2: matching transport keys reuse adapter with fresh session & cookiejar
+        runtime.execute(["u1"])
+        runtime.execute(["u2"])
+        self.assertIs(observed[0][2], observed[1][2])
+        self.assertIsNot(observed[0][0], observed[1][0])
+        self.assertIsNot(observed[0][1], observed[1][1])
+        self.assertEqual(observed[0][3], 1)
+        self.assertEqual(observed[1][3], 0)
+        # session.close() must NOT close the pooled adapter
+        self.assertEqual(observed[0][2].closed_count, 0)
+
+        # 3: distinct transport keys never share adapters
+        shared_adapter = observed[0][2]
+        for kwargs in (
+            {"verify": False},
+            {"prefer_system_certs": True},
+            {"legacy_ssl_support": True},
+            {"source_address": "0.0.0.0"},
+            {"proxies": {"https": "http://proxy:8080"}},
+        ):
+            rh_kwargs[0] = kwargs
+            runtime.execute(["u-key"])
+            self.assertIsNot(observed[-1][2], shared_adapter, f"key leaked for {kwargs}")
+
+        # 4: client_cert and verbose bypass pooling and are closed on session.close()
+        # (mounted on both https:// and http://, so FakeSession.close() closes twice)
+        for bypass_kwargs in (
+            {"client_cert": {"client_certificate": "/tmp/cert.pem"}},
+            {"verbose": True},
+        ):
+            rh_kwargs[0] = bypass_kwargs
+            runtime.execute(["u-bypass"])
+            self.assertEqual(observed[-1][4], 1)
+            self.assertEqual(observed[-1][2].closed_count, 2)
+
+        # 5: idle TTL expiry (55s) closes expired adapter and builds fresh one
+        rh_kwargs[0] = {}
+        now[0] += 56.0
+        runtime.execute(["u-ttl"])
+        self.assertEqual(shared_adapter.closed_count, 1)
+        fresh_adapter = observed[-1][2]
+        self.assertIsNot(fresh_adapter, shared_adapter)
+        self.assertEqual(fresh_adapter.closed_count, 0)
+
+        # 6: non-zero exit evicts & closes touched adapter
+        next_exit[0] = 1
+        runtime.execute(["u-fail"])
+        self.assertEqual(fresh_adapter.closed_count, 1)
+        next_exit[0] = 0
+
+        # 7: LRU capacity (8) evicts & closes oldest adapter
+        lru_adapters = []
+        for idx in range(9):
+            rh_kwargs[0] = {"source_address": f"10.0.0.{idx}"}
+            runtime.execute([f"u-lru-{idx}"])
+            lru_adapters.append(observed[-1][2])
+        self.assertEqual(lru_adapters[0].closed_count, 1)
+        self.assertEqual(lru_adapters[-1].closed_count, 0)
+
+        # 8: Worker shutdown invokes runtime.close() and closes all remaining adapters
+        incoming = b"".join(
+            [
+                encoded_frame("ready", "startup", {}),
+                encoded_frame("shutdown", "shutdown-1", {}),
+            ]
+        )
+        output = io.BytesIO()
+        diagnostics = io.StringIO()
+        worker = ytdlp_worker.Worker(
+            io.BytesIO(incoming),
+            output,
+            diagnostics,
+            lambda: runtime,
+            generation_id="gen-1",
+            worker_id="w-1",
+        )
+        self.assertEqual(worker.run(), 0)
+        for adapter in lru_adapters[1:]:
+            self.assertEqual(adapter.closed_count, 1)
+
+
+class InitOptimizationTests(unittest.TestCase):
+    """AC4: JsRuntime._info stat+PATH cache & add_default_info_extractors fast path."""
+
+    def test_js_runtime_info_stat_path_invalidation_and_none_not_cached(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        deno_cls = fake.utils._jsruntime.DenoJsRuntime
+
+        temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp_dir, True)
+        fake_bin = Path(temp_dir) / "deno"
+        fake_bin.write_bytes(b"v1")
+
+        return_none = [False]
+
+        def factory(self_rt):
+            if return_none[0]:
+                return None
+            return types.SimpleNamespace(name="deno", path=str(fake_bin), version="2.9.10")
+
+        deno_cls.next_info_factory = factory
+        seen = []
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            seen.append(deno_cls(str(fake_bin))._info()) or 0
+        )
+
+        # 1 & 2: identical stat & PATH -> single probe
+        runtime.execute(["u1"])
+        runtime.execute(["u2"])
+        self.assertEqual(deno_cls.probe_calls, 1)
+        self.assertIs(seen[0], seen[1])
+
+        # 3: file size change invalidates immediately
+        fake_bin.write_bytes(b"v2-longer-binary")
+        runtime.execute(["u3"])
+        self.assertEqual(deno_cls.probe_calls, 2)
+
+        # 4: PATH change misses
+        with mock.patch.dict(os.environ, {"PATH": temp_dir + os.pathsep + os.environ.get("PATH", "")}):
+            runtime.execute(["u4"])
+            self.assertEqual(deno_cls.probe_calls, 3)
+
+        # 5: None results are never cached
+        return_none[0] = True
+        fake.YoutubeDL.download_hook = lambda ydl, urls: (
+            seen.append(deno_cls("/nonexistent/deno")._info()) or 0
+        )
+        runtime.execute(["u5"])
+        runtime.execute(["u6"])
+        self.assertEqual(deno_cls.probe_calls, 5)
+
+    def test_default_extractors_fast_path_order_fresh_unsupported_and_custom_fallback(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        snapshots = []
+
+        def run_req(ydl, urls):
+            snapshots.append((list(ydl._ies.keys()), ydl._ies.get("FakeUnsupportedIE")))
+            return 0
+
+        fake.YoutubeDL.download_hook = run_req
+        runtime.execute(["u1"])
+        runtime.execute(["u2"])
+
+        self.assertEqual(fake.YoutubeDL.orig_add_default_calls, 1)
+        self.assertEqual(snapshots[0][0], ["Alpha", "Beta", "FakeUnsupportedIE"])
+        self.assertEqual(snapshots[1][0], ["Alpha", "Beta", "FakeUnsupportedIE"])
+        # Each YoutubeDL instance receives a fresh UnsupportedURLIE instance
+        self.assertIsNotNone(snapshots[0][1])
+        self.assertIsNot(snapshots[0][1], snapshots[1][1])
+
+        # Non-default allowed_extractors falls back to upstream
+        fake.parse_options = lambda args: types.SimpleNamespace(
+            ydl_opts={"allowed_extractors": ["custom"]}, urls=list(args)
+        )
+        runtime.execute(["u3"])
+        self.assertEqual(fake.YoutubeDL.orig_add_default_calls, 2)
+        self.assertEqual(snapshots[2][0], ["CustomOnly"])
+
+
+class CacheControlAndIsolationTests(unittest.TestCase):
+    """AC5: --no-cache-dir, --rm-cache-dir, multi-runtime isolation, degradation."""
+
+    def test_no_cache_dir_and_rm_cache_dir(self):
+        fake = _make_fake_yt_dlp_tree()
+        runtime = _make_runtime(fake)
+        self.addCleanup(runtime.close)
+        disk_cache = fake.cache.Cache()
+        req = types.SimpleNamespace(
+            video_id="v1", input=types.SimpleNamespace(player_url="/s/player/cafe1234/base.js")
+        )
+        jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(disk_cache)
+        sts_misses = [0]
+
+        def run_req(ydl, urls):
+            ie = fake.extractor.youtube._video.YoutubeIE(ydl)
+            if ie._load_player_data_from_cache("sts", "/s/player/cafe1234/base.js") is None:
+                sts_misses[0] += 1
+                ie._store_player_data_to_cache(20123, "sts", "/s/player/cafe1234/base.js")
+            list(jcp._real_bulk_solve([req]))
+            return 0
+
+        fake.YoutubeDL.download_hook = run_req
+
+        # --no-cache-dir bypasses writing & reading
+        runtime.execute(["--no-cache-dir", "u1"])
+        runtime.execute(["--no-cache-dir", "u2"])
+        self.assertEqual(sts_misses[0], 2)
+        self.assertEqual(len(jcp.get_player_calls), 2)
+
+        # Normal run populates caches; 2nd hits
+        runtime.execute(["u3"])
+        runtime.execute(["u4"])
+        self.assertEqual(sts_misses[0], 3)
+        self.assertEqual(len(jcp.get_player_calls), 3)
+
+        # --rm-cache-dir clears caches so that request misses and re-fetches
+        runtime.execute(["--rm-cache-dir", "u5"])
+        self.assertEqual(sts_misses[0], 4)
+        self.assertEqual(len(jcp.get_player_calls), 4)
+
+    def test_two_runtimes_idempotent_hooks_isolated_state_and_outside_passthrough(self):
+        fake = _make_fake_yt_dlp_tree()
+        rt1 = _make_runtime(fake)
+        hook_after_rt1 = fake.extractor.youtube._video.YoutubeIE._load_player_data_from_cache
+        rt2 = _make_runtime(fake)
+        hook_after_rt2 = fake.extractor.youtube._video.YoutubeIE._load_player_data_from_cache
+        self.addCleanup(rt1.close)
+        self.addCleanup(rt2.close)
+
+        # Hooks are installed idempotently (exact same function, no double-wrapping)
+        self.assertIs(hook_after_rt1, hook_after_rt2)
+
+        sts_misses = [0]
+
+        def run_req(ydl, urls):
+            ie = fake.extractor.youtube._video.YoutubeIE(ydl)
+            if ie._load_player_data_from_cache("sts", "/s/player/iso12345/base.js") is None:
+                sts_misses[0] += 1
+                ie._store_player_data_to_cache(20123, "sts", "/s/player/iso12345/base.js")
+            return 0
+
+        fake.YoutubeDL.download_hook = run_req
+        rt1.execute(["u1"])
+        rt1.execute(["u2"])
+        self.assertEqual(sts_misses[0], 1)
+
+        # Separate runtime instance must NOT see rt1's cached sts
+        rt2.execute(["u3"])
+        self.assertEqual(sts_misses[0], 2)
+
+        # Outside execute(), _ACTIVE_EXECUTION is None and hooks pass through
+        self.assertIsNone(ytdlp_worker._ACTIVE_EXECUTION)
+        direct_ydl = fake.YoutubeDL({})
+        direct_ie = fake.extractor.youtube._video.YoutubeIE(direct_ydl)
+        self.assertIsNone(direct_ie._load_player_data_from_cache("sts", "/s/player/iso12345/base.js"))
+        self.assertEqual(len(direct_ie.orig_player_loads), 1)
+
+    def test_minimal_stub_yt_dlp_degrades_gracefully(self):
+        stub = types.ModuleType("minimal_yt_dlp")
+        stub.version = types.SimpleNamespace(__version__="0.0.1")
+        stub.parse_options = lambda args: types.SimpleNamespace(ydl_opts={}, urls=list(args))
+
+        class MinimalYDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                sys.stdout.write("minimal-ok")
+                return 0
+
+        stub.YoutubeDL = MinimalYDL
+        runtime = _make_runtime(stub)
+        self.addCleanup(runtime.close)
+        res = runtime.execute(["example:test"])
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.stdout, "minimal-ok")
+
+
 if __name__ == "__main__":
     unittest.main()

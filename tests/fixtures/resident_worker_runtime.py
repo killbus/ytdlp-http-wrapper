@@ -83,6 +83,16 @@ if worker_id == "request-id-mismatch":
     request_id = "unexpected-request"
 elif worker_id == "crash-eof":
     sys.exit(17)
+elif worker_id == "shutdown-stderr-eof-before-reply":
+    if request["message_type"] != "shutdown":
+        raise RuntimeError("expected shutdown frame")
+    # Close stderr before emitting the shutdown acknowledgement to reproduce
+    # the Windows/Unix race where stderr EOF becomes ready before stdout is read.
+    sys.stderr.close()
+    os.close(2)
+    time.sleep(0.05)
+    write_frame("result", request_id, {"shutdown": True})
+    sys.exit(0)
 elif worker_id == "unexpected-frame":
     write_frame("pong", request_id, {})
     sys.exit(0)

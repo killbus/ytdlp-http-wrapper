@@ -98,6 +98,21 @@ async fn resident_worker_reuses_process_for_serial_requests() {
 }
 
 #[tokio::test]
+async fn resident_worker_shutdown_accepts_buffered_reply_after_stderr_eof() {
+    let Some(python) = find_python() else {
+        eprintln!("skipping resident worker test because Python is unavailable");
+        return;
+    };
+
+    let mut runtime_config = config(python);
+    runtime_config.worker_path = runtime_fixture_path();
+    runtime_config.worker_id = "shutdown-stderr-eof-before-reply".into();
+    let worker = ResidentWorker::start(runtime_config).await.unwrap();
+
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn resident_worker_rejects_generation_mismatch() {
     let Some(python) = find_python() else {
         eprintln!("skipping resident worker test because Python is unavailable");

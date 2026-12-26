@@ -258,7 +258,7 @@ impl ResidentWorker {
                 self.healthy = false;
                 let cancel_sent = self.send_empty(MessageType::Cancel, request_id).await;
                 if cancel_sent.is_ok() {
-                    let grace = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE");
+                    let grace = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", false);
                     let _ = timeout(CANCELLATION_GRACE, grace).await;
                 }
                 let (code, message) = if cancelled {
@@ -310,7 +310,7 @@ impl ResidentWorker {
         };
         write_typed_frame(&mut self.stdin, MessageType::Run, request_id, &payload).await?;
         let reply = self
-            .recv_typed::<RunReplyPayload>("WORKER_PROTOCOL_FAILURE")
+            .recv_typed::<RunReplyPayload>("WORKER_PROTOCOL_FAILURE", false)
             .await?;
         let reply = reply.ok_or_else(|| {
             err(
@@ -355,7 +355,9 @@ impl ResidentWorker {
 
     async fn exchange(&mut self) -> Result<(), ResidentWorkerError> {
         self.send_empty(MessageType::Shutdown, "shutdown").await?;
-        let reply = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE");
+        // A clean worker writes the shutdown ack and exits immediately, so
+        // stderr EOF can race ahead of reading the buffered stdout ack frame.
+        let reply = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", true);
         let reply = timeout(SHUTDOWN_TIMEOUT, reply).await.map_err(sherr)??;
         let reply =
             reply.ok_or_else(|| sherr("worker closed stdout before shutdown acknowledgement"))?;
@@ -401,7 +403,7 @@ impl ResidentWorker {
     }
 
     async fn handshake(&mut self, expected: &str) -> Result<(), ResidentWorkerError> {
-        let hello = self.recv_typed::<HelloPayload>("WORKER_HANDSHAKE_FAILURE");
+        let hello = self.recv_typed::<HelloPayload>("WORKER_HANDSHAKE_FAILURE", false);
         let hello = timeout(STARTUP_TIMEOUT, hello).await.map_err(herr)??;
         let hello = hello.ok_or_else(|| herr("worker closed stdout before hello"))?;
         if hello.message_type != MessageType::Hello {
@@ -429,15 +431,23 @@ impl ResidentWorker {
     }
 
     // Reads the next frame, racing stderr: any diagnostics byte is a failure.
+    // When `allow_stderr_eof` is true (graceful shutdown), a clean 0-byte
+    // stderr EOF falls through to drain any buffered reply frame from stdout.
     async fn recv_typed<P: DeserializeOwned>(
         &mut self,
         error_code: &'static str,
+        allow_stderr_eof: bool,
     ) -> Result<Option<TypedFrame<P>>, ResidentWorkerError> {
         let mut diagnostic = [0_u8; 8192];
         tokio::select! {
             biased;
             result = self.stderr.read(&mut diagnostic) => {
                 let size = result.map_err(|error| err(error_code, error))?;
+                if size == 0 && allow_stderr_eof {
+                    return read_typed_frame(&mut self.stdout)
+                        .await
+                        .map_err(|error| err(error_code, error));
+                }
                 self.append_diagnostics(&diagnostic[..size]);
                 let message = match size {
                     0 => "worker closed stderr before completing the protocol exchange",
