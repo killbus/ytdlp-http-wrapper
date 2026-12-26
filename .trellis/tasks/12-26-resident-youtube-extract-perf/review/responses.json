@@ -1,0 +1,18 @@
+{
+  "round": 1,
+  "scope_summary": "Implemented process-scoped resident worker extraction latency optimizations strictly inside worker/ytdlp_worker.py (bounded thread-safe _LruCache, per-runtime _ResidentCacheState, active-execution scoping, idempotent feature-detected yt_dlp hooks for preprocessed_player/sts/sigfuncs, cookie-isolated ytcfg, transport-only RequestsHTTPAdapter Keep-Alive pooling, stat+PATH-validated JsRuntime._info, default-only add_default_info_extractors fast path, --no-cache-dir/--rm-cache-dir honor, and shutdown cleanup) and added 12 deterministic unit tests covering AC1-AC5 in tests/test_ytdlp_worker.py. Left all Rust files, Cargo manifests, Dockerfile, scripts, CI workflows, and non-goals untouched.",
+  "changes": [
+    {
+      "file": "worker/ytdlp_worker.py",
+      "intent": "Add bounded _LruCache, _ResidentCacheState, _ExecutionContext, idempotent yt_dlp optimization hooks (player artifacts, cookie-isolated ytcfg, transport-only RequestsHTTPAdapter pool, JsRuntime._info stat cache, default extractor fast path), cache-control flag handling, failure eviction, and shutdown close()",
+      "spec_clause": "design.md §4.1-§4.7, §5"
+    },
+    {
+      "file": "tests/test_ytdlp_worker.py",
+      "intent": "Add 12 deterministic unit tests covering _LruCache and AC1-AC5 while preserving all 23 existing worker/fd/capture/property tests",
+      "spec_clause": "design.md §7"
+    }
+  ],
+  "test_notes": "All 35 tests in tests/test_ytdlp_worker.py (23 baseline + 12 new AC1-AC5 tests) plus all Rust/script CI gates verify LRU/TTL eviction, preprocessed_player hit/cap/no-disk-write/self-healing retry, sts/sigfuncs copy isolation, ytcfg cookie/option isolation/allowlist/TTL/fail-eviction, transport-only HTTP adapter reuse/bypass/eviction/shutdown close_pool, JsRuntime._info stat+PATH invalidation, default extractor fast path + fresh UnsupportedURLIE, --no-cache-dir/--rm-cache-dir, multi-runtime isolation, and minimal stub degradation.",
+  "finding_responses": []
+}

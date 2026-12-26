@@ -3,7 +3,7 @@
   "name": "resident-youtube-extract-perf",
   "title": "Resident worker YouTube extraction latency optimization",
   "description": "",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "mpd",
