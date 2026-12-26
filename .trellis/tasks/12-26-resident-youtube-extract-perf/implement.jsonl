@@ -1,0 +1,5 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/wrapper/backend/index.md", "reason": "Backend spec index and quality checklist"}
+{"file": ".trellis/spec/wrapper/backend/process-lifecycle.md", "reason": "Resident worker process lifecycle and §8 Python worker invariants"}
+{"file": ".trellis/spec/wrapper/backend/dependency-sources.md", "reason": "Python/EJS runtime ownership and no-Deno-pool rule"}
+{"file": ".trellis/tasks/12-26-resident-youtube-extract-perf/research/youtube-extract-latency-profile.md", "reason": "Measured production bottlenecks and yt-dlp hook signatures"}
