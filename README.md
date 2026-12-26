@@ -306,7 +306,7 @@ Archives include the release tag and target triple so each platform has its own
 download. For Linux x86_64:
 
 ```bash
-curl -fsSL https://github.com/killbus/ytdlp-http-wrapper/releases/download/v1.1.0/ytdlp-http-wrapper-v1.1.0-x86_64-unknown-linux-gnu.tar.gz \
+curl -fsSL https://github.com/killbus/ytdlp-http-wrapper/releases/download/v1.2.0/ytdlp-http-wrapper-v1.2.0-x86_64-unknown-linux-gnu.tar.gz \
   | tar xz
 ./ytdlp-http-wrapper
 ```
