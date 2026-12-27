@@ -85,6 +85,41 @@ cleanup; filesystem cleanup and response delivery take additional time. Windows
 terminates the JobObject immediately. Each output stream retains its first
 10 MiB and drains excess bytes without retaining them.
 
+#### Metadata output and media availability
+
+For metadata-only requests such as `--print '%()j' --skip-download`,
+`exit_code: 0` means extraction completed successfully; it does not guarantee
+that the returned media URLs are immediately readable. These requests bypass
+yt-dlp's downloader, including its wait for media availability. The wrapper
+returns the extraction result without adding an implicit readiness wait.
+
+Depending on the runtime and extractor, formats may include
+[`available_at`](https://github.com/yt-dlp/yt-dlp/blob/2026.12.12/yt_dlp/extractor/common.py#L259),
+a Unix timestamp in **seconds**, potentially fractional. Retain this field
+alongside URLs and headers for the formats actually selected (`requested_formats`,
+or the single selected format). Before the first media request, including an
+index/Range probe, wait until the maximum timestamp across the selected video
+and audio formats. Reapply this rule when resolving fresh URLs.
+
+Consumer pseudocode:
+
+```text
+timestamps = available_at values present on the selected formats
+require every timestamp is a finite, nonnegative number
+ready_at_seconds = max([0] + timestamps)
+wait_ms = max(0, ceil(ready_at_seconds * 1000 - unix_now_ms()))
+require wait_ms is finite and fits the consumer's remaining time budget
+await cancellable_delay(wait_ms)
+read the selected media URLs
+```
+
+Keep resolver and consumer clocks synchronized, preserve fractional seconds
+until conversion, and use the consumer's deadline/cancellation policy for the
+wait. If the required wait exceeds that budget, fail or defer the request; do
+not shorten the wait and read early. Missing or past timestamps add no declared
+wait, but do not promise successful access. Derive the delay from each result
+rather than using a fixed sleep; cache changes are not required.
+
 ## Configuration
 
 All options accept CLI flags (local dev) or environment variables (Docker). CLI flags take precedence.
