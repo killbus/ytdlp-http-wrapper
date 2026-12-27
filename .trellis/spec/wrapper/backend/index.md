@@ -8,7 +8,7 @@ This package is the root Rust HTTP wrapper, not `third_party/yt-dlp`.
 - Read [Process lifecycle](process-lifecycle.md) for subprocess changes.
 - Read [Dependency sources](dependency-sources.md) for Cargo patch or build-source changes.
 - Preserve `/run` request and response contracts and the 10 MiB output caps.
-- Validate `--denied-args` / `DENIED_ARGS` as a strict JSON array of strings at boot (fail-fast before runtime install/bind; no silent fallback) and propagate the validated policy via `AppState::denied_args` (including `online_update::execution_state`). Enforce exact and `optparse` prefix matching before `--` (exempting `--downloader` unless explicitly denied) and reject `-U` short clusters and `--up`..`--update-to` abbreviations from bypassing update routing.
+- Validate `--denied-args` / `DENIED_ARGS` as a strict JSON array of strings at boot (fail-fast before runtime install/bind; no silent fallback) and propagate the policy through `AppState`, including online activation/rollback. Read [Argument validation](argument-validation.md): use the installed parser's schema and an execution runtime lease, consume option values before interpreting `--`, resolve exact names before abbreviations, and recognize aliases by option identity. Do not restore string-prefix or any-token-containing-`U` heuristics.
 - Query deserialization tests assert extracted args and timeout values directly;
   verify execution/update routing in `tests/run_contract.rs`. Do not infer parsing
   success from a missing executable's HTTP 500 response.

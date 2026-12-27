@@ -1,4 +1,8 @@
 //! The ignored tests are native subprocess fixtures, launched through the executor.
+#[path = "fixtures/arguments.rs"]
+mod arguments;
+use arguments::state as test_state;
+
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use std::{fs, io::Write, path::PathBuf, process::Command, sync::Arc, time::Duration};
 use tempfile::TempDir;
@@ -128,7 +132,7 @@ fn fixture_ignore_term() -> TestResult {
 }
 
 fn state(parent: &TempDir, limit: usize) -> Result<Arc<AppState>, std::io::Error> {
-    Ok(Arc::new(AppState::new(
+    Ok(Arc::new(test_state(
         std::env::current_exe()?,
         limit,
         Some(parent.path().to_path_buf()),
@@ -212,7 +216,7 @@ async fn normal_and_spawn_failure_reclaim_only_owned_files() -> TestResult {
     assert!(request_dirs(&parent)?.is_empty());
     assert!(parent.path().join("_MEI_unrelated").exists());
     assert_eq!(state.semaphore.available_permits(), 1);
-    let missing = Arc::new(AppState::new(
+    let missing = Arc::new(test_state(
         parent.path().join("missing"),
         1,
         Some(parent.path().into()),
@@ -278,11 +282,7 @@ async fn invalid_temp_parent_is_reported_without_spawning() -> TestResult {
     let parent = tempfile::tempdir()?;
     let file = parent.path().join("not-a-directory");
     fs::write(&file, "keep")?;
-    let state = Arc::new(AppState::new(
-        std::env::current_exe()?,
-        1,
-        Some(file.clone()),
-    ));
+    let state = Arc::new(test_state(std::env::current_exe()?, 1, Some(file.clone())));
     let (status, body) = run(state.clone(), "fixture_normal", 10).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body["code"], "TEMP_FAILURE");

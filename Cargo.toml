@@ -27,6 +27,11 @@ tower = { version = "0.4", features = ["util"] }
 http-body-util = "0.1"
 proptest = "1"
 
+[patch.crates-io]
+# 9.1.0 plus the bounded Windows completion-port correctness fix.
+# Provenance and removal criteria: vendor/process-wrap/PATCH.md.
+process-wrap = { path = "vendor/process-wrap" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

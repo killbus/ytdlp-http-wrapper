@@ -193,6 +193,11 @@ fn assert_installed_plan(root: &Path, paths: &RuntimePaths, plan: &Value) {
     let manifest: Value =
         serde_json::from_slice(&fs::read(installed.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["runtime_id"], paths.runtime_id);
+    paths.argument_schema.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&paths.argument_schema).unwrap(),
+        manifest["plan"]["environment"]["argument_schema"]
+    );
     assert_eq!(
         manifest["platform"],
         json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH})

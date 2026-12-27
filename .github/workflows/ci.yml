@@ -41,6 +41,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: python scripts/ci.py check
+      - name: Differential argument grammar against real yt-dlp
+        run: uv run --no-project --with "yt-dlp[default]==2026.10.26" python -B scripts/parser-contract.py
       - run: python scripts/ci.py release
 
       - name: Verify and exercise official Linux onefile

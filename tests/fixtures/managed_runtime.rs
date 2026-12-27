@@ -26,6 +26,7 @@ pub fn wheel(path: &Path, version: &str, requires_python: &str, dependencies: &s
     let info = format!("yt_dlp-{version}.dist-info");
     let files = [
         ("yt_dlp/__init__.py".to_owned(), String::new()),
+        ("yt_dlp/options.py".to_owned(), "from optparse import OptionParser\ndef create_parser():\n    p = OptionParser()\n    p.add_option('--version', action='store_true')\n    p.add_option('-U', '--update', action='store_true')\n    return p\n".to_owned()),
         ("yt_dlp/version.py".to_owned(), format!("__version__ = '{version}'\n")),
         (format!("{info}/METADATA"), format!("Metadata-Version: 2.3\nName: yt-dlp\nVersion: {version}\nRequires-Python: {requires_python}\nProvides-Extra: default\nRequires-Dist: yt-dlp-ejs=={EJS_VERSION}; extra == 'default'\n{dependencies}\n")),
         (format!("{info}/WHEEL"), "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n".to_owned()),

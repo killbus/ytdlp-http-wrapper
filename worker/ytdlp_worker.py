@@ -284,18 +284,23 @@ def _install_player_artifact_hooks(yt_dlp_module: Any) -> None:
                 try:
                     try:
                         responses = list(orig_bulk_solve(self, group))
-                        if any(getattr(response, "error", None) is not None for response in responses) and player_url in execution.preprocessed_hit_urls:
-                            execution.state.preprocessed_players.pop((ejs_scope, f"player:{player_url}"))
-                            execution.bypass_preprocessed_urls.add(player_url)
-                            yield from orig_bulk_solve(self, group)
-                        else:
-                            yield from responses
                     except Exception:
                         if player_url not in execution.preprocessed_hit_urls:
                             raise
+                        retry = True
+                    else:
+                        retry = (
+                            player_url in execution.preprocessed_hit_urls
+                            and any(getattr(response, "error", None) is not None for response in responses)
+                        )
+                    # Keep the single fallback outside the initial attempt's
+                    # handler: its failure must propagate, never trigger a third solve.
+                    if retry:
                         execution.state.preprocessed_players.pop((ejs_scope, f"player:{player_url}"))
                         execution.bypass_preprocessed_urls.add(player_url)
                         yield from orig_bulk_solve(self, group)
+                    else:
+                        yield from responses
                 finally:
                     execution.active_ejs_section = previous_section
                     execution.active_ejs_scope = previous_scope
@@ -713,6 +718,34 @@ class _BoundedTextStream:
         return "".join(self._chunks)
 
 
+def argument_schema() -> dict[str, Any]:
+    """Export the installed parser's grammar once during runtime preparation."""
+    from yt_dlp.options import create_parser
+
+    parser = create_parser()
+    definitions: dict[int, dict[str, Any]] = {}
+    # Use the effective lookup tables, including aliases and conflict resolution.
+    for name, option in sorted({**parser._short_opt, **parser._long_opt}.items()):
+        entry = definitions.setdefault(id(option), {
+            "names": [],
+            "nargs": option.nargs if option.takes_value() else 0,
+            "update": False,
+            "dynamic": False,
+        })
+        entry["names"].append(name)
+        entry["update"] |= name in ("-U", "--update", "--update-to")
+        # These options can load or inject new argv/options. A static scan
+        # cannot establish their policy; reject them even with an empty deny list.
+        entry["dynamic"] |= name in (
+            "--alias", "--preset-alias", "-t", "--config-locations", "--config-location",
+        )
+    return {
+        "version": 1,
+        "allow_interspersed_args": parser.allow_interspersed_args,
+        "options": list(definitions.values()),
+    }
+
+
 class YtDlpRuntime:
     """Small adapter around yt-dlp to keep worker tests dependency-free."""
 
@@ -744,7 +777,8 @@ class YtDlpRuntime:
                 parsed = self._module.parse_options(list(args))
                 options = dict(parsed.ydl_opts)
                 urls = list(parsed.urls)
-                if options.get("rm_cachedir"):
+                remove_cache = parsed.options.rm_cachedir
+                if remove_cache:
                     self._cache_state.clear_data_caches()
                 execution = _ExecutionContext(
                     state=self._cache_state,
@@ -752,7 +786,13 @@ class YtDlpRuntime:
                 )
                 _ACTIVE_EXECUTION = execution
                 with self._module.YoutubeDL(options) as downloader:
-                    exit_code = int(downloader.download(urls) or 0)
+                    if remove_cache:
+                        downloader.cache.remove()
+                    # Like the CLI, removal alone is a complete operation.
+                    if remove_cache and not urls:
+                        exit_code = int(getattr(downloader, "_download_retcode", 0))
+                    else:
+                        exit_code = int(downloader.download(urls) or 0)
                 request_failed = exit_code != 0
             except SystemExit as error:
                 exit_code = int(error.code) if isinstance(error.code, int) else 1

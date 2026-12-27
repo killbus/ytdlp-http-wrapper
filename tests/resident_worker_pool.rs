@@ -914,9 +914,8 @@ async fn cancelling_active_dispatch_wakes_shutdown_drain_promptly() {
 
 /// AC3 (design.md section 8): dropping the ACTIVE dispatch future — the
 /// second cancellation trigger besides `CancellationToken` — must wake a
-/// queued waiter promptly through the lease's RAII release, retire the
-/// dropped worker's slot, and reap the worker process (`SlotLease::drop`
-/// containment contract, design.md section 4.4).
+/// queued waiter promptly after its tracked owner retires and reaps the
+/// worker, retaining the lease throughout containment cleanup.
 #[tokio::test]
 async fn aborting_active_dispatch_wakes_queued_waiter_promptly() {
     let Some(python) = find_python() else {
@@ -952,7 +951,7 @@ async fn aborting_active_dispatch_wakes_queued_waiter_promptly() {
     .expect("the active dispatch must lease the slot");
     // The worker reports its pid once the run frame is being executed, so the
     // abort below deterministically lands on the leased-and-running path
-    // (`worker_taken == true`) instead of the lazy-start race.
+    // instead of the lazy-start race.
     let pid = wait_for_pid_file(&pid_path).await;
 
     let manager_waiter = manager.clone();
@@ -970,9 +969,8 @@ async fn aborting_active_dispatch_wakes_queued_waiter_promptly() {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // The future-drop trigger: aborting the task drops the dispatch future at
-    // its await point, firing `SlotLease::drop` (retirement + release) with
-    // no cancellation token involved.
+    // Aborting the caller requests cancellation of the tracked owner, which
+    // must finish retirement and reap before releasing the queued waiter.
     active.abort();
 
     let waiter_result = tokio::time::timeout(Duration::from_secs(15), waiter)
@@ -986,9 +984,9 @@ async fn aborting_active_dispatch_wakes_queued_waiter_promptly() {
         "the waiter must wake before its deadline, not hang: {:?}",
         waiter_started.elapsed()
     );
-    // The lease drop retired the slot before releasing it for the waiter.
+    // The tracked owner retired the slot before releasing it for the waiter.
     assert_eq!(manager.pool().health().retires, 1);
-    // The dropped worker's process was reaped by the containment drop.
+    // Explicit containment cleanup reaped the worker before releasing it.
     wait_for_process_exit(pid).await;
     manager.shutdown().await.unwrap();
 }
@@ -1179,4 +1177,264 @@ async fn pool_starts_slots_concurrently_and_cleans_up_on_concurrent_failure() {
     );
     assert_eq!(health.retires, 0);
     pool.shutdown().await.unwrap();
+}
+
+fn lifecycle_pool(
+    python: PathBuf,
+    root: &Path,
+    settings: serde_json::Value,
+    capacity: usize,
+) -> Arc<ResidentWorkerPool> {
+    std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+    let mut config = base_config(python);
+    config.worker_path = fixture_path().join("resident_worker_start_lifecycle.py");
+    config.generation_id = root.to_str().unwrap().to_owned();
+    Arc::new(ResidentWorkerPool::for_config(&config, capacity))
+}
+
+async fn wait_for_file(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture did not create {}", path.display()));
+}
+
+async fn assert_startup_tree_stopped(root: &Path, worker_id: &str) {
+    let parent = wait_for_pid_file(&root.join(format!("{worker_id}.pid"))).await;
+    let child = wait_for_pid_file(&root.join(format!("{worker_id}.child.pid"))).await;
+    // Check at the shutdown boundary, rather than eventually accepting a
+    // process that outlived the cleanup result.
+    assert!(!process_exists(parent), "parent {parent} survived shutdown");
+    assert!(
+        !process_exists(child),
+        "descendant {child} survived shutdown"
+    );
+    let heartbeat = root.join(format!("{worker_id}.heartbeat"));
+    let stopped = std::fs::read(&heartbeat).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(std::fs::read(heartbeat).unwrap(), stopped);
+}
+
+#[tokio::test]
+async fn dropping_start_waits_for_handshaking_process_trees_during_shutdown() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "delays": {"worker-1": 30, "worker-2": 30}
+        }),
+        2,
+    );
+    let starting_pool = pool.clone();
+    let start = tokio::spawn(async move { starting_pool.start().await });
+    for id in ["worker-1", "worker-2"] {
+        wait_for_file(&root.path().join(format!("{id}.heartbeat"))).await;
+    }
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(15), pool.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    for id in ["worker-1", "worker-2"] {
+        assert_startup_tree_stopped(root.path(), id).await;
+    }
+    assert!(pool
+        .health()
+        .slots
+        .iter()
+        .all(|slot| slot.state == SlotState::Absent));
+}
+
+#[tokio::test]
+async fn shutdown_cancels_partial_start_without_late_worker_publication() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "delays": {"worker-2": 30}
+        }),
+        2,
+    );
+    let starting_pool = pool.clone();
+    let start = tokio::spawn(async move { starting_pool.start().await });
+    wait_for_file(&root.path().join("worker-1.ready")).await;
+    wait_for_file(&root.path().join("worker-1.heartbeat")).await;
+    wait_for_file(&root.path().join("worker-2.heartbeat")).await;
+    tokio::time::timeout(Duration::from_secs(15), pool.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.await.unwrap().is_err());
+    for id in ["worker-1", "worker-2"] {
+        assert_startup_tree_stopped(root.path(), id).await;
+    }
+    assert_eq!(
+        pool.start().await.unwrap_err().code(),
+        "WORKER_MANAGER_SHUTTING_DOWN"
+    );
+    assert!(pool
+        .health()
+        .slots
+        .iter()
+        .all(|slot| slot.state == SlotState::Absent));
+}
+
+#[tokio::test]
+async fn cancelled_lazy_start_is_reaped_before_releasing_the_slot() {
+    let Some(python) = find_python() else { return };
+    for drop_caller in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let pool = lifecycle_pool(
+            python.clone(),
+            root.path(),
+            serde_json::json!({
+                "delays": {"worker-1": 30}
+            }),
+            1,
+        );
+        let dispatch_pool = pool.clone();
+        let cancel = CancellationToken::new();
+        let dispatch_cancel = cancel.clone();
+        let dispatch = tokio::spawn(async move {
+            dispatch_pool
+                .dispatch_with_cancellation(
+                    "lazy",
+                    vec![],
+                    tokio::time::Instant::now() + Duration::from_secs(60),
+                    dispatch_cancel,
+                )
+                .await
+        });
+        wait_for_file(&root.path().join("worker-1.heartbeat")).await;
+        if drop_caller {
+            dispatch.abort();
+            assert!(dispatch.await.err().unwrap().is_cancelled());
+        } else {
+            cancel.cancel();
+            assert_eq!(
+                dispatch.await.unwrap().err().unwrap().code(),
+                "WORKER_CANCELLED"
+            );
+            assert_startup_tree_stopped(root.path(), "worker-1").await;
+        }
+        tokio::time::timeout(Duration::from_secs(15), pool.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_startup_tree_stopped(root.path(), "worker-1").await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_failure_remains_visible_to_subsequent_shutdown_callers() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "invalid_shutdown": true
+        }),
+        1,
+    );
+    pool.start().await.unwrap();
+    let first = pool.shutdown().await.unwrap_err();
+    let repeated = pool.shutdown().await.unwrap_err();
+    assert_eq!(first.code(), repeated.code());
+    assert_eq!(first.message(), repeated.message());
+}
+
+#[tokio::test]
+async fn partial_start_cleanup_failure_survives_caller_cancellation() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "delays": {"worker-2": 30}, "invalid_shutdown": true
+        }),
+        2,
+    );
+    let starting_pool = pool.clone();
+    let start = tokio::spawn(async move { starting_pool.start().await });
+    wait_for_file(&root.path().join("worker-1.ready")).await;
+    wait_for_file(&root.path().join("worker-1.heartbeat")).await;
+    wait_for_file(&root.path().join("worker-2.heartbeat")).await;
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    let error = pool.shutdown().await.unwrap_err();
+    assert_eq!(error.code(), "WORKER_SHUTDOWN_FAILURE");
+    assert_eq!(
+        pool.shutdown().await.unwrap_err().message(),
+        error.message()
+    );
+    for id in ["worker-1", "worker-2"] {
+        assert_startup_tree_stopped(root.path(), id).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_shutdown_caller_keeps_cleanup_owned_by_the_pool() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "delays": {"worker-1": 30}
+        }),
+        1,
+    );
+    let starting_pool = pool.clone();
+    let start = tokio::spawn(async move { starting_pool.start().await });
+    wait_for_file(&root.path().join("worker-1.heartbeat")).await;
+    let stopping_pool = pool.clone();
+    let stop = tokio::spawn(async move { stopping_pool.shutdown().await });
+    while !pool.is_shutting_down() {
+        tokio::task::yield_now().await;
+    }
+    stop.abort();
+    let _ = stop.await;
+    pool.shutdown().await.unwrap();
+    assert!(start.await.unwrap().is_err());
+    assert_startup_tree_stopped(root.path(), "worker-1").await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn pending_job_reaper_never_turns_a_cached_parent_exit_into_cleanup_success() {
+    let Some(python) = find_python() else { return };
+    let root = tempfile::tempdir().unwrap();
+    let pool = lifecycle_pool(
+        python,
+        root.path(),
+        serde_json::json!({
+            "leave_child_on_shutdown": true
+        }),
+        1,
+    );
+    pool.start().await.unwrap();
+    wait_for_file(&root.path().join("worker-1.heartbeat")).await;
+    let descendant = wait_for_pid_file(&root.path().join("worker-1.child.pid")).await;
+    let error = pool.shutdown().await.unwrap_err();
+    assert_eq!(error.code(), "WORKER_TERMINATION_FAILURE");
+    assert!(error.message().contains("job reaper is still pending"));
+    assert_eq!(
+        pool.shutdown().await.unwrap_err().message(),
+        error.message()
+    );
+    assert!(pool.is_shutting_down());
+    // A kill was still requested. Its eventual effect is useful evidence,
+    // but cannot retroactively prove the timed-out reaper completed safely.
+    wait_for_process_exit(descendant).await;
+    assert_startup_tree_stopped(root.path(), "worker-1").await;
 }

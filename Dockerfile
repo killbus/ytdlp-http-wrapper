@@ -5,12 +5,14 @@ RUN cargo install cargo-chef --version 0.1.77 --locked
 FROM chef AS planner
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY vendor/process-wrap vendor/process-wrap
 RUN mkdir src && echo "fn main() {}" > src/main.rs && \
     cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 WORKDIR /app
 COPY --from=planner /app/recipe.json recipe.json
+COPY vendor/process-wrap vendor/process-wrap
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
 RUN cargo build --release && \

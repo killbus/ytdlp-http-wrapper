@@ -74,6 +74,44 @@ def check_ejs(name):
     print(result.stdout, end="", flush=True)
 
 
+def check_arguments(name, version):
+    cases = (
+        (["-oURL.%(ext)s", "--version"], 200),
+        (["--netrc", "--version"], 200),
+        # --version terminates parsing even if policy regresses: no exec runs.
+        (["-o", "--", "--exec", "audit-marker", "--version"], 422),
+    )
+    for args, expected_status in cases:
+        response = docker(
+            "exec", name, "curl", "--silent", "--show-error",
+            "--max-time", "15", "--header", "Content-Type: application/json",
+            "--data", json.dumps({"args": args, "timeout_seconds": 10}),
+            "--write-out", "\n%{http_code}", "http://127.0.0.1:8080/run",
+        )
+        body, status = response.stdout.rsplit("\n", 1)
+        result = json.loads(body)
+        if int(status) != expected_status:
+            raise RuntimeError(f"argument contract failed for {args}: HTTP {status}, {result}")
+        if expected_status == 200:
+            if result.get("exit_code") != 0 or result.get("stdout", "").strip() != version:
+                raise RuntimeError(f"valid argument was not executed by {name}: {args}, {result}")
+        elif result.get("code") != "ARG_REJECTED":
+            raise RuntimeError(f"denied argument returned wrong error: {result}")
+
+
+def check_real_dependencies(name):
+    script = (Path(__file__).resolve().parents[1] / "tests" / "test_real_ytdlp.py").read_text(encoding="utf-8")
+    result = docker(
+        "exec", "--interactive", "--env",
+        "YTDLP_WORKER_DIR=" + LIBS_DIR + "/runtime/worker",
+        name, LIBS_DIR + "/runtime/python/bin/python", "-I", "-B", "-",
+        input=script, check=False,
+    )
+    print(result.stdout, end="", flush=True)
+    print(result.stderr, end="", file=sys.stderr, flush=True)
+    result.check_returncode()
+
+
 def smoke(image, timeout, version):
     volume = "ytdlp-boot-smoke-" + uuid.uuid4().hex
     names = [volume + "-cli", volume + "-resident"]
@@ -94,10 +132,12 @@ def smoke(image, timeout, version):
                     raise RuntimeError(f"{backend} {key} is not in stable managed storage: {base}")
             if observed != current["plan"]["yt_dlp_version"]:
                 raise RuntimeError(f"{backend} returned wrong explicit yt-dlp version: {observed}")
+            check_arguments(name, observed)
             if manifest is not None:
                 if text != manifest or "runtime_reused" not in docker("logs", name).stdout:
                     raise RuntimeError("offline resident restart did not reuse unchanged runtime")
                 check_ejs(name)
+                check_real_dependencies(name)
             manifest = text
             stop(name)
             print(f"Verified {backend}: {observed}, runtime {current['runtime_id']}", flush=True)

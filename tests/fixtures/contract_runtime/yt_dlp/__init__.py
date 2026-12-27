@@ -29,7 +29,11 @@ version = SimpleNamespace(__version__="fixture-version")
 
 
 def parse_options(args):
-    return SimpleNamespace(ydl_opts={"contract_args": list(args)}, urls=list(args))
+    return SimpleNamespace(
+        options=SimpleNamespace(rm_cachedir=False),
+        ydl_opts={"contract_args": list(args)},
+        urls=list(args),
+    )
 
 
 class YoutubeDL:

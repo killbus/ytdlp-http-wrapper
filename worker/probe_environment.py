@@ -53,7 +53,7 @@ for name in ("lib", "core"):
     bundle = getattr(solver, name)()
     assert isinstance(bundle, str) and bundle.strip(), f"missing or empty EJS {name} bundle"
 
-runpy.run_path(str(root / "worker" / "ytdlp_worker.py"), run_name="runtime_probe")
+worker = runpy.run_path(str(root / "worker" / "ytdlp_worker.py"), run_name="runtime_probe")
 
 packages = sorted(
     ({"name": item.metadata["Name"], "version": item.version}
@@ -75,4 +75,5 @@ print(json.dumps({
     "yt_dlp_distribution_version": distribution.version,
     "packages": packages,
     "site_packages": site_packages,
+    "argument_schema": worker["argument_schema"](),
 }, sort_keys=True))

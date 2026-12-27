@@ -130,6 +130,7 @@ pub struct RuntimePaths {
     pub worker_path: PathBuf,
     pub python_path_entries: Vec<PathBuf>,
     pub runtime_id: String,
+    pub argument_schema: crate::arguments::ArgumentSchema,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -799,6 +800,9 @@ fn validate_runtime(
         return Err(RuntimeErrorCode::IntegrityFailure
             .err("installed interpreter/distribution identity changed"));
     }
+    paths.argument_schema =
+        crate::arguments::ArgumentSchema::from_json(observed["argument_schema"].clone())
+            .map_err(|error| RuntimeErrorCode::IntegrityFailure.err(error))?;
     paths.python_path_entries = observed["site_packages"]
         .as_array()
         .ok_or_else(|| RuntimeErrorCode::IntegrityFailure.err("probe omitted venv package paths"))?
@@ -944,6 +948,7 @@ fn runtime_paths(directory: &Path, runtime_id: &str, binary_name: &str) -> Runti
         worker_path: directory.join("worker").join(WORKER_SCRIPT_NAME),
         python_path_entries: Vec::new(),
         runtime_id: runtime_id.to_owned(),
+        argument_schema: crate::arguments::ArgumentSchema::default(),
     }
 }
 
@@ -2223,7 +2228,7 @@ mod tests {
             resolved.worker_yt_dlp_version.as_deref(),
             Some("2026.09.23")
         );
-        fixture.install(b"# changed embedded worker\n");
+        fixture.install(&[WORKER_SCRIPT, b"\n# changed embedded worker\n"].concat());
         assert_eq!(persisted_config(boot.clone()).yt_dlp_version, "2026.09.23");
         boot.yt_dlp_version = "2026.09.02".into();
         assert_eq!(persisted_config(boot).yt_dlp_version, "2026.09.02");
@@ -2413,7 +2418,8 @@ mod tests {
         let first = fixture.install(WORKER_SCRIPT);
         let installed = fixture.root().join("runtime");
         fs::write(installed.join("old-only"), b"old").unwrap();
-        let worker = b"# different embedded build\n";
+        let changed_worker = [WORKER_SCRIPT, b"\n# different embedded build\n"].concat();
+        let worker = changed_worker.as_slice();
         // Record the existing offline update's real uv/probe commands, without
         // replacing their output or provisioning a managed interpreter.
         // The warm path fails manifest verification (worker hash changed) before

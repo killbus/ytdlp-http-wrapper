@@ -18,6 +18,7 @@ pub struct AppState {
     pub temp_dir: Option<PathBuf>,
     pub backend: crate::backend::Backend,
     pub denied_args: Arc<Vec<String>>,
+    pub argument_schema: Arc<crate::arguments::ArgumentSchema>,
     pub(crate) updater: Option<crate::online_update::OnlineUpdater>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tasks: TaskTracker,
@@ -31,6 +32,7 @@ impl AppState {
             temp_dir,
             backend: crate::backend::Backend::default_backend(),
             denied_args: Arc::new(executor::denied_args_from_env_or_default()),
+            argument_schema: Arc::default(),
             updater: None,
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -47,6 +49,12 @@ impl AppState {
     /// Installs a boot-validated argument policy (design.md section 4.1).
     pub fn with_denied_args(mut self, denied_args: Vec<String>) -> Self {
         self.denied_args = Arc::new(denied_args);
+        self
+    }
+
+    /// Supply the grammar obtained from this execution runtime's boot probe.
+    pub fn with_argument_schema(mut self, schema: crate::arguments::ArgumentSchema) -> Self {
+        self.argument_schema = Arc::new(schema);
         self
     }
 
@@ -71,12 +79,14 @@ impl AppState {
         paths: crate::runtime_installer::RuntimePaths,
         version: String,
     ) -> Self {
+        self.argument_schema = Arc::new(paths.argument_schema.clone());
         let execution = Arc::new(Self {
             binary_path: self.binary_path.clone(),
             semaphore: self.semaphore.clone(),
             temp_dir: self.temp_dir.clone(),
             backend: self.backend.clone(),
             denied_args: self.denied_args.clone(),
+            argument_schema: self.argument_schema.clone(),
             updater: None,
             shutdown: self.shutdown.clone(),
             tasks: self.tasks.clone(),

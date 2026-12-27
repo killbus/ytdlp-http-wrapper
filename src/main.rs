@@ -381,6 +381,7 @@ mod tests {
             worker_path: root.join("runtime/worker/ytdlp_worker.py"),
             python_path_entries: vec![root.join("runtime/python/site-packages")],
             runtime_id: "runtime-fixture-identity".into(),
+            argument_schema: ytdlp_http_wrapper::arguments::ArgumentSchema::default(),
         }
     }
 
