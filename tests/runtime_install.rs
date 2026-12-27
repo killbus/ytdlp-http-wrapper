@@ -1058,14 +1058,14 @@ fn dependency_graph_has_no_yt_dlp_or_lofty() {
     }
 
     let manifest = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(
-        !manifest.contains("[patch.crates-io]"),
-        "the lofty patch block must be removed from Cargo.toml"
-    );
-    assert!(
-        !manifest.contains("yt-dlp"),
-        "the yt-dlp crate must not be declared in Cargo.toml"
-    );
+    // Other crates may need patches (currently process-wrap); reject the
+    // removed crates rather than the entire patch section.
+    for crate_name in ["yt-dlp", "lofty"] {
+        assert!(
+            !manifest.contains(crate_name),
+            "the {crate_name} crate must not be declared in Cargo.toml"
+        );
+    }
     let lock = fs::read_to_string(manifest_dir.join("Cargo.lock")).expect("read Cargo.lock");
     for crate_name in ["yt-dlp", "lofty"] {
         assert!(

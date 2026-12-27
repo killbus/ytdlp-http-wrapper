@@ -18,6 +18,9 @@
   check all lockfile packages originating from that Git repository.
 - The yt-dlp Cargo dependency and its lofty patch were removed together with
   their replacement installer. Do not reintroduce either as a runtime manager.
+  `dependency_graph_has_no_yt_dlp_or_lofty` checks both crate names in the
+  manifest, resolved dependency graph and lockfile. Do not reject the entire
+  `[patch.crates-io]` section: unrelated reviewed patches remain valid.
 - Use CI for locked Clippy, tests and release builds; do not repeat heavyweight
   work locally. Local formatting and lockfile/source verification are sufficient
   before pushing a reviewed repair to the PR branch.
