@@ -23,6 +23,10 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "fixtures/arguments.rs"]
+mod arguments;
+use arguments::state as test_state;
+
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use serde_json::{json, Value};
 use std::{fs, path::Path, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -83,7 +87,7 @@ fn find_python() -> Option<PathBuf> {
 /// fixture script is the first argument, so the CLI backend spawns exactly the
 /// same process the resident worker's `yt_dlp` stand-in spawns.
 fn cli_state(parent: &TempDir, python: &Path) -> Arc<AppState> {
-    Arc::new(AppState::new(
+    Arc::new(test_state(
         python.to_path_buf(),
         1,
         Some(parent.path().to_path_buf()),
@@ -107,7 +111,7 @@ fn resident_state(parent: &TempDir, python: PathBuf) -> Arc<AppState> {
         temp_dir: Some(parent.path().to_path_buf()),
     }));
     Arc::new(
-        AppState::new(
+        test_state(
             PathBuf::from("non-existent-yt-dlp"),
             1,
             Some(parent.path().to_path_buf()),
@@ -130,7 +134,7 @@ fn scripted_resident_state(parent: &TempDir, python: PathBuf, worker_id: &str) -
         temp_dir: Some(parent.path().to_path_buf()),
     }));
     Arc::new(
-        AppState::new(
+        test_state(
             PathBuf::from("non-existent-yt-dlp"),
             1,
             Some(parent.path().to_path_buf()),

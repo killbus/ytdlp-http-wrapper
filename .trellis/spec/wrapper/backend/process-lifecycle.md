@@ -35,6 +35,8 @@ include cleanup time. Hold the permit until that cleanup returns.
 | Condition | HTTP / code | Resource behavior |
 |---|---|---|
 | Denied argument | 422 ARG_REJECTED | No permit/process/temp directory |
+| Invalid/unresolved argument structure | 422 ARG_PARSE | No permit/process/temp directory |
+| Runtime argument metadata unavailable | 503 ARGUMENT_SCHEMA_UNAVAILABLE | No permit/process/temp directory |
 | Admission closed or shutdown before spawn | 503 SHUTTING_DOWN | No process |
 | Temp creation/resolution fails | 500 TEMP_FAILURE | No process; permit returned |
 | Spawn fails | 500 SPAWN_FAILURE | Owned directory explicitly removed |
@@ -70,11 +72,16 @@ execution. Unix polls group disappearance using safe killpg(None). Windows waits
 on the JobObject only after successful termination. If that wait times out,
 preserve the wrapper/handle because process-wrap may have a raw-handle blocking
 waiter. Close admission; the executable bounds runtime blocking-thread teardown.
+Once a resident Job wait has timed out, do not re-enter the library's cached
+wait and reinterpret success as proof of cleanup. Keep the pending handle alive
+and propagate `WORKER_TERMINATION_FAILURE` / `UPDATE_STOP_FAILURE`.
 A functioning Unix init reaper is required, including for zombie group members.
 
 ## 8. Resident Worker Pool & Python Worker Invariants
+- `--rm-cache-dir` is `ParsedOptions.options.rm_cachedir`, never a `ydl_opts` entry. Clear the current worker's data/JS-info caches and call upstream `Cache.remove()` before a requested download; removal alone must not download or refill caches. `--no-cache-dir` bypasses player data/preprocessed caches; extractor structure, JS-info and transport reuse remain independent. Disk removal with cache disabled follows upstream behavior. No cross-worker clearing is implied.
+- A cached player failure may retry without that cache exactly once. The fallback must sit outside the initial attempt's exception handler; its exception propagates. Buffer the initial responses until deciding whether to use them, and restore execution scope/instance flags in `finally`. Test against real `ParsedOptions`, cache and EJS interfaces as well as fault-injection fakes.
 - `ResidentWorkerPool` waiters (`acquire_lease` and `shutdown`) must arm `Notify::notified()` via `tokio::pin!` + `.enable()` before scanning slot state; `SlotLease::release_inner()` must call `wake.notify_waiters()` on every exit path (normal release, error, or future drop).
-- `acquire_lease` must re-check `shutting_down` after claiming an `Absent`/`Idle` slot, and `shutdown()` must store `shutting_down = true` (`SeqCst`) followed immediately by `notify_waiters()` so no worker can spawn after `shutdown()` returns `Ok(())`. `start()` launches unstarted slots concurrently via `tokio::spawn` and awaits every handle before storing workers or concurrently shutting down all newly started siblings on any partial-start failure.
+- `acquire_lease` must re-check `shutting_down` after claiming an `Absent`/`Idle` slot. Register startup and dispatch owners with the pool under the same synchronization used to close admission. Caller cancellation signals these owners; it does not drop handshake/cleanup futures or detach untracked tasks. Start slots concurrently, await every result and settle all partial starts before reporting completion. Shutdown cancels and awaits all owners plus ready workers, prevents late publication, and retains uncertain cleanup failures for later callers. Aborting the shutdown caller must not abort the cleanup owner. Initial activation and lazy replacement obey the same ownership rules.
 - Shared containment, temp ownership, Win32 verbatim path stripping, and Unix adaptive `1 ms -> 20 ms` `wait_for_group` live in private leaf `src/process.rs` (zero `crate::*` imports), reused by `supervisor.rs` and `resident_worker.rs`. `supervisor::Resources::drop` must evaluate `temp.keep()` unconditionally before `tracing::error!` so preservation never depends on an enabled tracing subscriber.
 - Resident request cancellation must cancel via `CancellationToken` (`dispatch_with_cancellation`) and await settlement before dropping temp ownership or releasing the permit. `TEMP_CLEANUP_FAILURE` and `WORKER_TERMINATION_FAILURE` must close admission (`begin_shutdown()`). Windows verbatim `\\?\` / `\\?\UNC\` prefixes must be stripped from `request_temp` passed to Python workers.
 - `worker/ytdlp_worker.py` must save, set, and idempotently restore `tempfile.tempdir` alongside `cwd` and `TMPDIR`/`TMP`/`TEMP` per request; `main()` must duplicate OS fd 1/2 into dedicated protocol/diagnostic streams and redirect fd 1/2 to `os.devnull`; `YtDlpRuntime.execute` must bound stdout/stderr capture to 10 MiB UTF-8-safe prefixes (`_BoundedTextStream`) without raising into `yt-dlp`.

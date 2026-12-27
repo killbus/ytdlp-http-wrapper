@@ -36,47 +36,6 @@ pub fn denied_args_from_env_or_default() -> Vec<String> {
     }
 }
 
-fn reject_denied_args(args: &[String], denied: &[String]) -> Result<(), String> {
-    if denied.is_empty() {
-        return Ok(());
-    }
-    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
-        let key = arg.split('=').next().unwrap_or(arg);
-        // `--downloader` is distinct-allowed even though `--downloader-args` is denied.
-        let denied_prefix = |d: &String| d.starts_with("--") && d.starts_with(key);
-        let exact = denied.iter().any(|d| d == key);
-        let abbreviated = key.starts_with("--")
-            && key.len() > 2
-            && key != "--downloader"
-            && denied.iter().any(denied_prefix);
-        if exact || abbreviated {
-            return Err(format!(
-                "Argument '{key}' is not allowed by DENIED_ARGS policy"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Detects standalone and `optparse`-abbreviated update requests before `--`.
-fn update_requested(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            let key = arg.split('=').next().unwrap_or(arg);
-            // Short-option clusters (e.g. `-Uv`) containing `U` count as updates.
-            let short_cluster_u = arg
-                .strip_prefix('-')
-                .filter(|rest| !rest.starts_with('-'))
-                .is_some_and(|rest| rest.contains('U'));
-            key == "-U"
-                || short_cluster_u
-                || (key.starts_with("--")
-                    && key.len() >= 4
-                    && ("--update".starts_with(key) || "--update-to".starts_with(key)))
-        })
-}
-
 /// Untagged `/run` response body serialized straight to the wire (no JSON DOM).
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -92,19 +51,44 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
     let request_id = format!("request-{next_id}");
     let request_started = Instant::now();
 
-    if let Err(message) = reject_denied_args(&payload.args, &state.denied_args) {
-        let backend = state.backend.name();
-        warn!(
-            request_id,
-            backend,
-            log_type = "audit",
-            result = "argument_rejected",
-            "{message}"
-        );
-        return failure(StatusCode::UNPROCESSABLE_ENTITY, "ARG_REJECTED", message);
-    }
+    // Select and pin a runtime before interpreting argv. The same read lease
+    // travels into the ordinary request's tracked supervisor.
+    let runtime_lease = if let Some(updater) = &state.updater {
+        Some(tokio::select! {
+            lease = updater.active.clone().read_owned() => lease,
+            _ = state.shutdown.cancelled() => return failure(StatusCode::SERVICE_UNAVAILABLE, "SHUTTING_DOWN", "Service is shutting down".into()),
+        })
+    } else {
+        None
+    };
+    let execution_state = runtime_lease
+        .as_ref()
+        .map_or_else(|| state.clone(), |lease| lease.state.clone());
+    let analysis = match execution_state
+        .argument_schema
+        .analyze(&payload.args, &execution_state.denied_args)
+    {
+        Ok(analysis) => analysis,
+        Err(error) => {
+            warn!(
+                request_id,
+                backend = execution_state.backend.name(),
+                log_type = "audit",
+                result = "argument_rejected",
+                code = error.code,
+                "{}",
+                error.message
+            );
+            let status = if error.code == "ARGUMENT_SCHEMA_UNAVAILABLE" {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            return failure(status, error.code, error.message);
+        }
+    };
     let duration = Duration::from_secs(payload.timeout_seconds.unwrap_or(30).clamp(1, 300));
-    if update_requested(&payload.args) {
+    if analysis.update_requested {
         if payload.args.len() != 1 || !matches!(payload.args[0].as_str(), "--update" | "-U") {
             return failure(StatusCode::UNPROCESSABLE_ENTITY, "UPDATE_ARGUMENTS", "Use --update or -U alone; combined update/download requests and --update-to are not supported".into());
         }
@@ -115,6 +99,9 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
                 "Service runtime updates are not configured".into(),
             );
         }
+        // The update coordinator takes a write lease; never attempt an upgrade
+        // while holding the read lease used for argument validation.
+        drop(runtime_lease);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let update_state = state.clone();
         state.tasks.spawn(async move {
@@ -132,18 +119,7 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
             ),
         };
     }
-    // The tracked supervisor owns this lease through process/temp cleanup.
-    let runtime_lease = if let Some(updater) = &state.updater {
-        Some(tokio::select! {
-            lease = updater.active.clone().read_owned() => lease,
-            _ = state.shutdown.cancelled() => return failure(StatusCode::SERVICE_UNAVAILABLE, "SHUTTING_DOWN", "Service is shutting down".into()),
-        })
-    } else {
-        None
-    };
-    let state = runtime_lease
-        .as_ref()
-        .map_or(state, |lease| lease.state.clone());
+    let state = execution_state;
     let queue_started = Instant::now();
     let permit = match state.semaphore.clone().acquire_owned().await {
         Ok(permit) => permit,
@@ -253,289 +229,15 @@ mod tests {
             .contains("DENIED_ARGS"));
         assert!(parse_denied_args(r#"["--a", 3]"#).is_err());
     }
-
-    #[test]
-    fn exact_and_prefix_matches_are_rejected_before_sentinel() {
-        let denied = default_denied_args();
-        for args in [
-            vec!["--exec".to_string()],
-            vec!["--exe".to_string()],
-            vec!["--exec-b".to_string(), "code".to_string()],
-            vec!["--config-location=path".to_string()],
-            vec!["--ppa".to_string()],
-            vec!["--netrc-cmd".to_string()],
-            vec!["--downloader-a".to_string()],
-            vec!["https://example.org".to_string(), "--alias=x".to_string()],
-        ] {
-            assert!(
-                reject_denied_args(&args, &denied).is_err(),
-                "expected rejection for {args:?}"
-            );
-        }
-        // Positional arguments after the `--` sentinel are never flags.
-        assert!(reject_denied_args(&["--".to_string(), "--exec".to_string()], &denied).is_ok());
-    }
-
-    #[test]
-    fn distinct_allowed_long_flags_survive_prefix_matching() {
-        let denied = default_denied_args();
-        assert!(
-            reject_denied_args(&["--downloader".to_string(), "aria2c".to_string()], &denied)
-                .is_ok()
-        );
-        assert!(reject_denied_args(&["--cookies".to_string(), "f".to_string()], &denied).is_ok());
-        // An explicitly configured --downloader entry still blocks exactly.
-        assert!(
-            reject_denied_args(&["--downloader".to_string()], &["--downloader".to_string()])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn update_requests_cover_clusters_and_optparse_prefixes() {
-        for args in [
-            vec!["-U".to_string()],
-            vec!["-Uv".to_string()],
-            vec!["-vU".to_string()],
-            vec!["--update".to_string()],
-            vec!["--upd".to_string()],
-            vec!["--up".to_string()],
-            vec!["--update-to=stable".to_string()],
-            vec!["--update-to".to_string()],
-        ] {
-            assert!(update_requested(&args), "expected update request {args:?}");
-        }
-        for args in [
-            vec!["--username".to_string(), "user".to_string()],
-            vec!["--u".to_string()],
-            vec!["--version".to_string()],
-            vec!["--".to_string(), "-U".to_string()],
-        ] {
-            assert!(
-                !update_requested(&args),
-                "unexpected update request {args:?}"
-            );
-        }
-    }
 }
 
 #[cfg(test)]
 mod property_tests {
     #![allow(clippy::unwrap_used)]
-
     use super::*;
     use proptest::prelude::*;
-
-    fn prop_config() -> ProptestConfig {
-        ProptestConfig {
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        }
-    }
-
-    fn alpha_dash_char() -> impl Strategy<Value = char> {
-        prop_oneof![
-            6 => prop::char::range('a', 'z'),
-            2 => prop::char::range('A', 'Z'),
-            2 => prop::char::range('0', '9'),
-            1 => Just('-'),
-        ]
-    }
-
-    /// Arbitrary `--<alpha-dash>` long flag.
-    fn any_long_flag() -> impl Strategy<Value = String> {
-        prop::collection::vec(alpha_dash_char(), 1..=12)
-            .prop_map(|chars| format!("--{}", chars.into_iter().collect::<String>()))
-    }
-
-    /// Benign argument strings that never match a denied entry nor an
-    /// update request, so they keep either property focused on the token
-    /// under test.
-    fn benign_arg() -> impl Strategy<Value = &'static str> {
-        prop::sample::select(vec![
-            "input.mp4",
-            "https://example.org",
-            "-f",
-            "best",
-            "--verbose",
-            "--no-playlist",
-        ])
-    }
-
-    /// Denied policy: the production default or an arbitrary generated one.
-    fn any_denied_policy() -> impl Strategy<Value = Vec<String>> {
-        prop::option::of(prop::collection::vec(any_long_flag(), 1..=4))
-            .prop_map(|policy| policy.unwrap_or_else(default_denied_args))
-    }
-
-    /// Short-option cluster (`-<alnum>...`) guaranteed to contain `U`.
-    fn update_cluster() -> impl Strategy<Value = String> {
-        prop::collection::vec(
-            prop_oneof![
-                6 => prop::char::range('a', 'z'),
-                3 => Just('U'),
-                2 => prop::char::range('0', '9'),
-            ],
-            1..=6,
-        )
-        .prop_filter("cluster must contain 'U'", |chars| chars.contains(&'U'))
-        .prop_map(|chars| format!("-{}", chars.into_iter().collect::<String>()))
-    }
-
-    /// Prefix of `--update` or `--update-to` of length >= 4.
-    fn update_long_prefix() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("--update".to_string()),
-            Just("--update-to".to_string())
-        ]
-        .prop_flat_map(|flag| (4usize..=flag.len()).prop_map(move |len| flag[..len].to_string()))
-    }
-
     proptest! {
-        #![proptest_config(prop_config())]
-
-        /// Property R7.1: every non-empty `optparse` prefix of every denied
-        /// entry (with optional `=val`) is rejected, wherever it appears
-        /// before the `--` sentinel.
-        #[test]
-        fn denied_flags_and_optparse_prefixes_are_rejected_before_sentinel(
-            denied in any_denied_policy(),
-            with_value in prop::bool::ANY,
-            benign in prop::collection::vec(benign_arg(), 0..=3),
-            sentinel_tail in prop::bool::ANY,
-        ) {
-            for entry in &denied {
-                for prefix_len in 3..=entry.len() {
-                    let key = &entry[..prefix_len];
-                    if key == "--downloader" && !denied.iter().any(|d| d == "--downloader") {
-                        continue;
-                    }
-                    let flag = if with_value {
-                        format!("{key}=value")
-                    } else {
-                        key.to_string()
-                    };
-                    let mut args: Vec<String> =
-                        benign.iter().map(|arg| (*arg).to_string()).collect();
-                    args.push(flag);
-                    if sentinel_tail {
-                        args.push("--".to_string());
-                        args.push("output.mp4".to_string());
-                    }
-                    prop_assert!(
-                        reject_denied_args(&args, &denied).is_err(),
-                        "expected rejection of {args:?} under {denied:?}"
-                    );
-                }
-            }
-        }
-
-        /// Property R7.2: denied flags (or their prefixes) strictly after
-        /// `--` never trigger rejection.
-        #[test]
-        fn denied_flags_after_sentinel_are_allowed(
-            denied in any_denied_policy(),
-            with_value in prop::bool::ANY,
-        ) {
-            for entry in &denied {
-                for prefix_len in 3..=entry.len() {
-                    let key = &entry[..prefix_len];
-                    let flag = if with_value {
-                        format!("{key}=value")
-                    } else {
-                        key.to_string()
-                    };
-                    let args = vec!["input.mp4".to_string(), "--".to_string(), flag];
-                    prop_assert!(
-                        reject_denied_args(&args, &denied).is_ok(),
-                        "expected {args:?} to pass under {denied:?}"
-                    );
-                }
-            }
-        }
-
-        /// Property R7.3: `--downloader` is distinct-allowed, and arbitrary
-        /// long flags that neither equal nor prefix a denied entry pass.
-        #[test]
-        fn distinct_and_unrelated_long_flags_are_allowed(
-            flag in any_long_flag().prop_filter(
-                "flag must not exactly or partially match a denied entry",
-                |flag| {
-                    default_denied_args()
-                        .iter()
-                        .all(|d| !d.starts_with(flag.as_str()))
-                },
-            ),
-        ) {
-            let denied = default_denied_args();
-            prop_assert!(
-                reject_denied_args(std::slice::from_ref(&flag), &denied).is_ok(),
-                "unexpected rejection of {flag}"
-            );
-            let valued = format!("{flag}=aria2c");
-            prop_assert!(reject_denied_args(&[valued], &denied).is_ok());
-            prop_assert!(
-                reject_denied_args(&["--downloader".to_string()], &denied).is_ok()
-            );
-            prop_assert!(
-                reject_denied_args(&["--downloader=aria2c".to_string()], &denied).is_ok()
-            );
-        }
-
-        /// Property R7.4 (positive): short clusters containing `U` and
-        /// `--update`/`--update-to` prefixes of length >= 4 (optionally with
-        /// `=val`) are detected before the `--` sentinel.
-        #[test]
-        fn update_requests_are_detected_before_sentinel(
-            token in prop_oneof![update_cluster(), update_long_prefix()],
-            with_value in prop::bool::ANY,
-            benign in prop::collection::vec(benign_arg(), 0..=3),
-        ) {
-            let mut args: Vec<String> =
-                benign.iter().map(|arg| (*arg).to_string()).collect();
-            args.push(if with_value {
-                format!("{token}=stable")
-            } else {
-                token
-            });
-            prop_assert!(update_requested(&args), "expected update request {args:?}");
-        }
-
-        /// Property R7.4 (negative): non-matching flags and any update token
-        /// appearing only after `--` are not detected.
-        #[test]
-        fn non_update_tokens_are_not_detected(
-            flag in any_long_flag().prop_filter(
-                "flag must not be an update prefix",
-                |flag| {
-                    !("--update".starts_with(flag.as_str())
-                        || "--update-to".starts_with(flag.as_str()))
-                },
-            ),
-            benign in prop::collection::vec(benign_arg(), 0..=3),
-        ) {
-            let mut args: Vec<String> =
-                benign.iter().map(|arg| (*arg).to_string()).collect();
-            args.push(flag);
-            prop_assert!(
-                !update_requested(&args),
-                "unexpected update request {args:?}"
-            );
-            for args in [
-                vec!["--u".to_string()],
-                vec!["--upx".to_string()],
-                vec!["-v".to_string()],
-                vec!["--format".to_string()],
-            ] {
-                prop_assert!(!update_requested(&args), "unexpected {args:?}");
-            }
-            prop_assert!(!update_requested(&["--".to_string(), "-U".to_string()]));
-            prop_assert!(!update_requested(&[
-                "--".to_string(),
-                "--update".to_string()
-            ]));
-        }
-
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
         /// Property R7.5 (round-trip): arbitrary string arrays survive the
         /// `serde_json` -> `parse_denied_args` round trip.
         #[test]

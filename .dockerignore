@@ -5,5 +5,7 @@ target/
 Dockerfile
 third_party/
 *.md
+!vendor/process-wrap/README.md
+!vendor/process-wrap/PATCH.md
 .gitignore
 AGENTS.md

@@ -43,8 +43,9 @@ impl ResidentWorkerManager {
         &self.pool
     }
 
-    /// Idempotent start; a failure leaves the manager empty so the next
-    /// request retries the start.
+    /// Idempotent start. A clean startup failure can be retried; uncertain
+    /// process cleanup permanently closes this pool and remains visible to
+    /// shutdown callers. Dropping this wait requests tracked cancellation.
     pub async fn ensure_started(&self) -> Result<(), ResidentWorkerError> {
         self.pool.start().await
     }

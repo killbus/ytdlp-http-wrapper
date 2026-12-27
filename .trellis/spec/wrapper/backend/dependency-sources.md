@@ -1,5 +1,14 @@
 # Dependency Sources
 
+- `process-wrap` remains version 9.1.0 with a local patch in
+  `vendor/process-wrap`. Preserve its registry checksum/VCS revision, licenses
+  and minimal delta documented in `PATCH.md`. Windows completion-port waits
+  must only succeed on `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`, skip intermediate
+  notifications and propagate non-timeout errors. The native descendant test
+  proves why an arbitrary completion cannot authorize runtime rollback. Include
+  path dependencies in both Docker cargo-chef stages. Remove the patch only
+  after a pinned replacement passes the same Windows and Linux lifecycle gates.
+
 - Keep Git patches pinned to a full commit hash and commit the matching lockfile.
 - A successful locked/offline build only proves that the local cache is usable.
   When changing Git sources or investigating CI fetch failures, fetch the exact

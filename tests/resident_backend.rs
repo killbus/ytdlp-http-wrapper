@@ -1,5 +1,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "fixtures/arguments.rs"]
+mod arguments;
+use arguments::state as test_state;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -86,7 +90,7 @@ fn state_with(
     manager: Option<Arc<ResidentWorkerManager>>,
     temp_dir: Option<PathBuf>,
 ) -> Arc<AppState> {
-    let state = AppState::new(PathBuf::from("non-existent-yt-dlp"), 2, temp_dir)
+    let state = test_state(PathBuf::from("non-existent-yt-dlp"), 2, temp_dir)
         .with_backend(Backend::Resident(manager));
     Arc::new(state)
 }
@@ -212,7 +216,7 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
     // One permit: the cancelled request must release admission again, and only
     // after its worker and temp directory are reclaimed.
     let state = Arc::new(
-        AppState::new(
+        test_state(
             PathBuf::from("non-existent-yt-dlp"),
             1,
             Some(parent.path().into()),

@@ -56,7 +56,7 @@ pub struct ResidentWorkerConfig {
     pub temp_dir: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ResidentWorkerError {
     code: String,
     message: String,
@@ -90,7 +90,10 @@ impl From<ProtocolError> for ResidentWorkerError {
 
 #[derive(Debug)]
 pub struct ResidentWorker {
-    child: Box<dyn ChildWrapper>,
+    child: Option<Box<dyn ChildWrapper>>,
+    reaped: bool,
+    #[cfg(windows)]
+    reaper_pending: bool,
     #[cfg(unix)]
     pgid: i32,
     stdin: ChildStdin,
@@ -139,6 +142,18 @@ fn retires_on(error: &ResidentWorkerError) -> bool {
 
 impl ResidentWorker {
     pub async fn start(config: ResidentWorkerConfig) -> Result<Self, ResidentWorkerError> {
+        Self::start_with_cancellation(config, CancellationToken::new()).await
+    }
+
+    /// Cancellation interrupts the handshake, then waits for containment
+    /// cleanup. The pool owns this future until it returns.
+    pub(crate) async fn start_with_cancellation(
+        config: ResidentWorkerConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self, ResidentWorkerError> {
+        if cancel.is_cancelled() {
+            return Err(err("WORKER_CANCELLED", "worker startup was cancelled"));
+        }
         let python_path = join_python_path(&config.python_path_entries)?;
         let mut command = CommandWrap::with_new(&config.python_path, |command| {
             command
@@ -164,7 +179,10 @@ impl ResidentWorker {
         let stdout = piped(child.stdout().take(), "stdout")?;
         let stderr = piped(child.stderr().take(), "stderr")?;
         let mut worker = Self {
-            child,
+            child: Some(child),
+            reaped: false,
+            #[cfg(windows)]
+            reaper_pending: false,
             #[cfg(unix)]
             pgid,
             stdin,
@@ -176,14 +194,19 @@ impl ResidentWorker {
             healthy: true,
             temp_dir: config.temp_dir,
         };
-        if let Err(error) = worker.handshake(&config.expected_yt_dlp_version).await {
+        let handshake = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(err("WORKER_CANCELLED", "worker startup was cancelled")),
+            result = worker.handshake(&config.expected_yt_dlp_version) => result,
+        };
+        if let Err(error) = handshake {
             return Err(worker.terminate_preserving(error).await);
         }
         Ok(worker)
     }
 
     pub fn process_id(&self) -> Option<u32> {
-        self.child.id()
+        self.child.as_ref().and_then(|child| child.id())
     }
     pub fn is_healthy(&self) -> bool {
         self.healthy
@@ -219,7 +242,7 @@ impl ResidentWorker {
             .await
     }
 
-    async fn execute_with_deadline(
+    pub(crate) async fn execute_with_deadline(
         &mut self,
         request_id: &str,
         args: Vec<String>,
@@ -367,22 +390,29 @@ impl ResidentWorker {
             return Err(sherr("worker returned an invalid shutdown acknowledgement"));
         }
         self.stdin.shutdown().await.map_err(sherr)?;
-        let status = timeout(SHUTDOWN_TIMEOUT, self.child.inner_mut().wait())
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| sherr("worker child is unavailable"))?;
+        let status = timeout(SHUTDOWN_TIMEOUT, child.inner_mut().wait())
             .await
             .map_err(sherr)?
             .map_err(sherr)?;
         #[cfg(unix)]
-        if timeout(REAP_TIMEOUT, wait_for_group(self.pgid))
+        timeout(REAP_TIMEOUT, wait_for_group(self.pgid))
             .await
-            .is_err()
-        {
-            return Err(sherr("worker descendants remained after graceful shutdown"));
-        }
-        #[cfg(windows)]
-        timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child))
-            .await
-            .map_err(sherr)?
+            .map_err(|_| sherr("worker descendants remained after graceful shutdown"))?
             .map_err(sherr)?;
+        #[cfg(windows)]
+        {
+            self.reaper_pending = true;
+            timeout(REAP_TIMEOUT, wait_reaped(&mut **child))
+                .await
+                .map_err(sherr)?
+                .map_err(sherr)?;
+            self.reaper_pending = false;
+        }
+        self.reaped = true;
         let mut buffer = [0_u8; 8192];
         while let size @ 1.. = self.stderr.read(&mut buffer).await.map_err(sherr)? {
             self.append_diagnostics(&buffer[..size]);
@@ -477,24 +507,74 @@ impl ResidentWorker {
     }
 
     async fn terminate(&mut self) -> Result<(), ResidentWorkerError> {
-        #[cfg(unix)]
-        send_sigterm_ignoring_esrch(&mut *self.child).map_err(terr)?;
-        #[cfg(unix)]
-        if matches!(
-            timeout(SHUTDOWN_TIMEOUT, wait_reaped(&mut *self.child, self.pgid)).await,
-            Ok(Ok(()))
-        ) {
+        self.healthy = false;
+        if self.reaped {
             return Ok(());
         }
-        start_kill_ignoring_esrch(&mut *self.child).map_err(terr)?;
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| terr("worker child is unavailable"))?;
+        #[cfg(unix)]
+        send_sigterm_ignoring_esrch(&mut **child).map_err(terr)?;
+        #[cfg(unix)]
+        if matches!(
+            timeout(SHUTDOWN_TIMEOUT, wait_reaped(&mut **child, self.pgid)).await,
+            Ok(Ok(()))
+        ) {
+            self.reaped = true;
+            return Ok(());
+        }
+        start_kill_ignoring_esrch(&mut **child).map_err(terr)?;
+        #[cfg(windows)]
+        if self.reaper_pending {
+            // process-wrap caches the direct child's Exited status before
+            // its blocking JobObject reaper finishes. A second wait may
+            // return that cached status without waiting for the job, so it
+            // cannot establish quiescence or make the old port safe to close.
+            return Err(terr(
+                "worker job reaper is still pending; process handle retained",
+            ));
+        }
         // Wrapper wait is safe only after a successful kill or graceful exit.
         #[cfg(unix)]
-        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child, self.pgid)).await;
+        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut **child, self.pgid)).await;
+        #[cfg(windows)]
+        {
+            self.reaper_pending = true;
+        }
         #[cfg(not(unix))]
-        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut *self.child)).await;
+        let reaped = timeout(REAP_TIMEOUT, wait_reaped(&mut **child)).await;
         reaped
             .map_err(|error| terr(format!("{REAP_WHAT}: {error}")))?
-            .map_err(|error| terr(format!("{REAP_WHAT}: {error}")))
+            .map_err(|error| terr(format!("{REAP_WHAT}: {error}")))?;
+        self.reaped = true;
+        #[cfg(windows)]
+        {
+            self.reaper_pending = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResidentWorker {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            // Last resort for panic/runtime teardown. This requests group/job
+            // termination; only the explicit async path proves reclamation.
+            if let Err(error) = start_kill_ignoring_esrch(&mut *child) {
+                tracing::warn!(worker_id = %self.worker_id, %error, "last-resort worker termination failed");
+            }
+            #[cfg(windows)]
+            if self.reaper_pending {
+                // process-wrap's blocking waiter may still use the completion
+                // port. Preserve its handle just like the CLI supervisor.
+                std::mem::forget(child);
+            }
+        }
     }
 }
 
@@ -519,6 +599,100 @@ mod tests {
     use crate::worker_protocol::{read_frame, write_typed_frame, MessageType};
     use serde_json::{json, Map};
     use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pending_job_wait_is_not_reentered_and_its_handle_is_preserved() {
+        use super::{ResidentWorker, ResidentWorkerConfig};
+        use process_wrap::tokio::ChildWrapper;
+        use std::{
+            future::Future,
+            io,
+            pin::Pin,
+            process::ExitStatus,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+        };
+
+        #[derive(Debug)]
+        struct PendingJob {
+            inner: Box<dyn ChildWrapper>,
+            waits: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for PendingJob {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl ChildWrapper for PendingJob {
+            fn inner(&self) -> &dyn ChildWrapper {
+                self.inner.inner()
+            }
+            fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+                self.inner.inner_mut()
+            }
+            fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+                unreachable!("the pending reaper must retain its wrapper")
+            }
+            fn start_kill(&mut self) -> io::Result<()> {
+                self.inner.start_kill()
+            }
+            fn wait(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+                if self.waits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::pin(std::future::pending())
+                } else {
+                    // Models process-wrap's cached-parent-exit shortcut.
+                    self.inner.wait()
+                }
+            }
+        }
+        let Some(python) = ["python", "python3"].into_iter().find(|candidate| {
+            std::process::Command::new(candidate)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }) else {
+            return;
+        };
+        let mut worker = ResidentWorker::start(ResidentWorkerConfig {
+            python_path: python.into(),
+            worker_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/resident_worker_runtime.py"),
+            python_path_entries: vec![],
+            generation_id: "pending-reaper".into(),
+            worker_id: "worker-1".into(),
+            expected_yt_dlp_version: "fixture-version".into(),
+            temp_dir: None,
+        })
+        .await
+        .unwrap();
+        let waits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        worker.child = Some(Box::new(PendingJob {
+            inner: worker.child.take().unwrap(),
+            waits: waits.clone(),
+            drops: drops.clone(),
+        }));
+        let error = worker.shutdown().await.unwrap_err();
+        assert_eq!(error.code(), "WORKER_TERMINATION_FAILURE");
+        assert_eq!(
+            waits.load(Ordering::SeqCst),
+            1,
+            "a cached exit must not be used as job-reap evidence"
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "the pending waiter may still reference the handle"
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_uses_envelope_request_id_and_empty_payload() {

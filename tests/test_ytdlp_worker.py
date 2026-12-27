@@ -419,7 +419,7 @@ class FdIsolationTests(unittest.TestCase):
             "from types import SimpleNamespace\n"
             "version = SimpleNamespace(__version__='fixture-version')\n"
             "def parse_options(args):\n"
-            "    return SimpleNamespace(ydl_opts={}, urls=list(args))\n"
+            "    return SimpleNamespace(options=SimpleNamespace(rm_cachedir=False), ydl_opts={}, urls=list(args))\n"
             "class YoutubeDL:\n"
             "    def __init__(self, options):\n"
             "        self.urls = list(options.get('urls', []))\n"
@@ -994,6 +994,8 @@ def _make_fake_yt_dlp_tree():
     cache_mod = types.ModuleType("fake_yt_dlp.cache")
 
     class FakeCache:
+        removals = 0
+
         def __init__(self):
             self.disk_loads = []
             self.disk_stores = []
@@ -1006,6 +1008,10 @@ def _make_fake_yt_dlp_tree():
         def store(self, section, key, data, dtype="json"):
             self.disk_stores.append((section, key, data))
             self.disk[(section, key)] = data
+
+        def remove(self):
+            type(self).removals += 1
+            self.disk.clear()
 
     cache_mod.Cache = FakeCache
     yt_dlp.cache = cache_mod
@@ -1228,6 +1234,7 @@ def _make_fake_yt_dlp_tree():
 
         def __init__(self, options):
             self.params = dict(options)
+            self.cache = FakeCache()
             self.proxies = dict(options.get("_proxies") or {})
             self.cookiejar = list(options.get("_cookies") or [])
             self._ies = {}
@@ -1267,15 +1274,16 @@ def _make_fake_yt_dlp_tree():
 
     def parse_options(args):
         opts = {}
+        cli_opts = types.SimpleNamespace(rm_cachedir=False)
         urls = []
         for arg in args:
             if arg == "--no-cache-dir":
                 opts["cachedir"] = False
             elif arg == "--rm-cache-dir":
-                opts["rm_cachedir"] = True
+                cli_opts.rm_cachedir = True
             else:
                 urls.append(arg)
-        return types.SimpleNamespace(ydl_opts=opts, urls=urls)
+        return types.SimpleNamespace(options=cli_opts, ydl_opts=opts, urls=urls)
 
     yt_dlp.YoutubeDL = FakeYoutubeDL
     yt_dlp.parse_options = parse_options
@@ -1499,6 +1507,42 @@ class PlayerArtifactCacheTests(unittest.TestCase):
         )
         runtime.execute(["u3"])
         self.assertEqual(len(dev_jcp.get_player_calls), 1)
+
+    def test_cached_error_with_failing_fallback_is_not_retried_twice(self):
+        for initial_failure in ("response", "exception"):
+            with self.subTest(initial_failure=initial_failure):
+                fake = _make_fake_yt_dlp_tree()
+                runtime = _make_runtime(fake)
+                self.addCleanup(runtime.close)
+                request = types.SimpleNamespace(
+                    video_id="video", input=types.SimpleNamespace(player_url="player.js")
+                )
+                jcp = fake.extractor.youtube.jsc._builtin.ejs.EJSBaseJCP(fake.cache.Cache())
+                observed = []
+
+                def download(ydl, urls):
+                    observed.extend(jcp._real_bulk_solve([request]))
+                    return 0
+
+                fake.YoutubeDL.download_hook = download
+                self.assertEqual(runtime.execute(["warm"]).exit_code, 0)
+                observed.clear()
+                jcp.solve_calls.clear()
+
+                def failing_solver(url, cached, player, group):
+                    if cached and initial_failure == "response":
+                        return {"responses": [
+                            types.SimpleNamespace(error=None, response="partial"),
+                            types.SimpleNamespace(error=ValueError("stale"), response=None),
+                        ]}
+                    raise ValueError("cached failure" if cached else "fallback failure")
+
+                jcp._solver_fn = failing_solver
+                self.assertEqual(runtime.execute(["fail"]).exit_code, 1)
+                self.assertEqual([call[1] for call in jcp.solve_calls], [True, False])
+                self.assertEqual(observed, [])
+                self.assertIsNone(ytdlp_worker._ACTIVE_EXECUTION)
+                self.assertNotIn("_ENABLE_PREPROCESSED_PLAYER_CACHE", jcp.__dict__)
 
     def test_sts_and_sigfuncs_cache_hit_and_copy_isolation(self):
         fake = _make_fake_yt_dlp_tree()
@@ -1743,7 +1787,9 @@ class InitOptimizationTests(unittest.TestCase):
 
         # Non-default allowed_extractors falls back to upstream
         fake.parse_options = lambda args: types.SimpleNamespace(
-            ydl_opts={"allowed_extractors": ["custom"]}, urls=list(args)
+            options=types.SimpleNamespace(rm_cachedir=False),
+            ydl_opts={"allowed_extractors": ["custom"]},
+            urls=list(args),
         )
         runtime.execute(["u3"])
         self.assertEqual(fake.YoutubeDL.orig_add_default_calls, 2)
@@ -1790,6 +1836,15 @@ class CacheControlAndIsolationTests(unittest.TestCase):
         runtime.execute(["--rm-cache-dir", "u5"])
         self.assertEqual(sts_misses[0], 4)
         self.assertEqual(len(jcp.get_player_calls), 4)
+        self.assertEqual(fake.cache.Cache.removals, 1)
+
+        # Standalone removal must not download or immediately refill caches.
+        self.assertEqual(runtime.execute(["--rm-cache-dir"]).exit_code, 0)
+        self.assertEqual(fake.cache.Cache.removals, 2)
+        self.assertEqual(sts_misses[0], 4)
+        runtime.execute(["u6"])
+        self.assertEqual(sts_misses[0], 5)
+        self.assertEqual(len(jcp.get_player_calls), 5)
 
     def test_two_runtimes_idempotent_hooks_isolated_state_and_outside_passthrough(self):
         fake = _make_fake_yt_dlp_tree()
@@ -1831,7 +1886,9 @@ class CacheControlAndIsolationTests(unittest.TestCase):
     def test_minimal_stub_yt_dlp_degrades_gracefully(self):
         stub = types.ModuleType("minimal_yt_dlp")
         stub.version = types.SimpleNamespace(__version__="0.0.1")
-        stub.parse_options = lambda args: types.SimpleNamespace(ydl_opts={}, urls=list(args))
+        stub.parse_options = lambda args: types.SimpleNamespace(
+            options=types.SimpleNamespace(rm_cachedir=False), ydl_opts={}, urls=list(args),
+        )
 
         class MinimalYDL:
             def __init__(self, options):

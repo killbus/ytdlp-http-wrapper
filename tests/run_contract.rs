@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+#[path = "fixtures/arguments.rs"]
+mod arguments;
+use arguments::state as test_state;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -7,10 +11,10 @@ use axum::{
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 use tower::ServiceExt;
-use ytdlp_http_wrapper::routes::{self, AppState};
+use ytdlp_http_wrapper::routes;
 
 fn app() -> axum::Router {
-    routes::app(Arc::new(AppState::new(
+    routes::app(Arc::new(test_state(
         PathBuf::from("non-existent-yt-dlp"),
         1,
         None,
@@ -59,7 +63,7 @@ async fn get_and_post_keep_the_public_request_contract() {
 
 #[tokio::test]
 async fn denied_arguments_are_rejected_before_admission() {
-    let state = Arc::new(AppState::new(PathBuf::from("non-existent-yt-dlp"), 1, None));
+    let state = Arc::new(test_state(PathBuf::from("non-existent-yt-dlp"), 1, None));
     let response = routes::app(state.clone())
         .oneshot(
             Request::builder()
@@ -148,7 +152,7 @@ async fn update_aliases_never_fall_through_to_a_download_backend() {
 #[tokio::test]
 async fn configured_denied_args_policy_is_enforced_from_state() {
     let state = Arc::new(
-        AppState::new(PathBuf::from("non-existent-yt-dlp"), 1, None)
+        test_state(PathBuf::from("non-existent-yt-dlp"), 1, None)
             .with_denied_args(vec!["--version".to_string()]),
     );
     let response = routes::app(state.clone())
@@ -172,7 +176,7 @@ async fn configured_denied_args_policy_is_enforced_from_state() {
 
     // An empty blocklist allows everything through to the backend.
     let permissive = Arc::new(
-        AppState::new(PathBuf::from("non-existent-yt-dlp"), 1, None).with_denied_args(Vec::new()),
+        test_state(PathBuf::from("non-existent-yt-dlp"), 1, None).with_denied_args(Vec::new()),
     );
     let response = routes::app(permissive)
         .oneshot(
@@ -271,4 +275,80 @@ async fn abbreviated_update_requests_are_rejected_before_dispatch() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body(response).await["code"], "SPAWN_FAILURE");
+}
+
+#[tokio::test]
+async fn structural_errors_and_denials_precede_resource_admission() {
+    for (args, code) in [
+        (vec!["-o", "--", "--exec", "command"], "ARG_REJECTED"),
+        (vec!["--unknown"], "ARG_PARSE"),
+        (vec!["--u"], "ARG_PARSE"),
+        (vec!["-o"], "ARG_PARSE"),
+        (vec!["--netrc=value"], "ARG_PARSE"),
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state(
+            "non-existent".into(),
+            1,
+            Some(parent.path().into()),
+        ));
+        let response = routes::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"args": args}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body(response).await["code"], code);
+        assert_eq!(state.semaphore.available_permits(), 1);
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn legal_values_and_exact_netrc_reach_admission() {
+    for args in [
+        vec!["-oURL.%(ext)s"],
+        vec!["-uUser", "--password", "dummy"],
+        vec!["--netrc"],
+        vec!["--", "--exec", "command"],
+    ] {
+        let state = Arc::new(test_state("non-existent".into(), 1, None));
+        state.begin_shutdown();
+        let response = routes::app(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"args": args}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body(response).await["code"], "SHUTTING_DOWN");
+    }
+}
+
+#[tokio::test]
+async fn missing_runtime_grammar_fails_closed() {
+    let state = Arc::new(routes::AppState::new("non-existent".into(), 1, None));
+    let response = routes::app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/run?args=--version")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body(response).await["code"], "ARGUMENT_SCHEMA_UNAVAILABLE");
+    assert_eq!(state.semaphore.available_permits(), 1);
 }

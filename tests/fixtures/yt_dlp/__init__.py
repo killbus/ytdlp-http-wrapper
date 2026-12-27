@@ -7,6 +7,7 @@ version = SimpleNamespace(__version__="fixture-version")
 
 def parse_options(args):
     return SimpleNamespace(
+        options=SimpleNamespace(rm_cachedir=False),
         ydl_opts={"fixture_args": list(args)},
         urls=list(args),
     )

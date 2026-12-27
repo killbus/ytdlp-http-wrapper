@@ -4,6 +4,13 @@ Lightweight HTTP wrapper that executes `yt-dlp` commands and returns JSON result
 Before serving, boot installs or validates one pinned runtime under `--libs-dir`.
 The CLI backend remains the default; the resident backend is explicitly selected.
 
+Resident caches belong to individual workers. `--rm-cache-dir` clears the current
+worker's data caches and calls yt-dlp's disk cache removal before any download;
+used alone it only removes caches. It does not broadcast to other workers.
+`--no-cache-dir` bypasses player data and preprocessed-player caches; JS runtime
+information, extractor structure and HTTP transport reuse remain independent.
+Combining these two flags retains the upstream behavior of disabled disk caches.
+
 ## Quick Start
 
 ```bash
@@ -27,6 +34,15 @@ curl -s -X POST http://localhost:8080/run \
 |---|---|---|---|
 | `args` | `string[]` | yes | — |
 | `timeout_seconds` | `int` | no | `30` |
+
+Argument validation uses the selected runtime's yt-dlp option definitions,
+including aliases, abbreviations, short clusters and attached values. A `--`
+consumed as an option value does not end validation. Denied options return
+HTTP 422 `ARG_REJECTED`; unknown, ambiguous or incomplete argument structure
+returns HTTP 422 `ARG_PARSE` before execution resources are allocated.
+Dynamic argument expansion (`--alias`, `--preset-alias` / `-t`, and explicit
+configuration files) also returns `ARG_PARSE` when not already denied: expand
+these into explicit arguments so their policy can be checked.
 
 Response `200 OK`:
 ```json
@@ -91,7 +107,7 @@ All options accept CLI flags (local dev) or environment variables (Docker). CLI 
 | `--worker-pool-size` | — | `WORKER_POOL_SIZE` | `1` | Resident pool capacity; must be at least 1, including when CLI is selected |
 | `--max-concurrent` | — | `MAX_CONCURRENT_PROCESSES` | CPU×2 | Max concurrent yt-dlp processes |
 | `--temp-dir` | — | `YTDLP_TEMP_DIR` | OS temp directory | Existing parent for isolated request temporary files |
-| `--denied-args` | — | `DENIED_ARGS` | *(built-in list)* | JSON blocklist; `[]` to allow all |
+| `--denied-args` | — | `DENIED_ARGS` | *(built-in list)* | JSON blocklist; `[]` disables this blocklist, retaining structural argument validation |
 | | | `RUST_LOG` | `info` | Tracing level (EnvFilter) |
 
 ```bash

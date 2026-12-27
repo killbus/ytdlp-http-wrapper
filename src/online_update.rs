@@ -415,6 +415,7 @@ fn execution_state(root: &AppState, paths: &RuntimePaths, backend: Backend) -> A
         temp_dir: root.temp_dir.clone(),
         backend,
         denied_args: root.denied_args.clone(),
+        argument_schema: Arc::new(paths.argument_schema.clone()),
         updater: None,
         shutdown: root.shutdown.clone(),
         tasks: root.tasks.clone(),
@@ -486,6 +487,7 @@ mod tests {
             worker_path: "unused".into(),
             python_path_entries: vec![],
             runtime_id: "old".into(),
+            argument_schema: crate::arguments::test_schema(),
         };
         let state = Arc::new(
             AppState::new(paths.binary_path.clone(), 1, None).with_updates(
@@ -523,9 +525,51 @@ mod tests {
             worker_path: "unused".into(),
             python_path_entries: vec![],
             runtime_id: "new".into(),
+            argument_schema: crate::arguments::test_schema(),
         };
         let state = execution_state(&root, &paths, Backend::default_backend());
         assert_eq!(state.denied_args.as_ref(), &["--version".to_string()]);
+        assert_eq!(state.argument_schema.as_ref(), &paths.argument_schema);
+    }
+
+    #[test]
+    fn activation_and_rollback_take_grammar_from_the_selected_paths() {
+        let root = AppState::new("root".into(), 1, None);
+        let old = RuntimePaths {
+            binary_path: "old".into(),
+            python_path: "unused".into(),
+            worker_path: "unused".into(),
+            python_path_entries: vec![],
+            runtime_id: "old".into(),
+            argument_schema: crate::arguments::test_schema(),
+        };
+        let mut next = old.clone();
+        next.binary_path = "new".into();
+        next.argument_schema = crate::arguments::ArgumentSchema::from_json(serde_json::json!({
+            "version": 1, "allow_interspersed_args": true,
+            "options": [{"names": ["--new-option"], "nargs": 0, "update": false, "dynamic": false}]
+        }))
+        .unwrap();
+        let state = execution_state(&root, &next, Backend::default_backend());
+        assert_eq!(state.binary_path, next.binary_path);
+        assert!(state
+            .argument_schema
+            .analyze(&["--new-option".into()], &[])
+            .is_ok());
+        assert!(state
+            .argument_schema
+            .analyze(&["--version".into()], &[])
+            .is_err());
+        let restored = execution_state(&root, &old, Backend::default_backend());
+        assert_eq!(restored.binary_path, old.binary_path);
+        assert!(restored
+            .argument_schema
+            .analyze(&["--version".into()], &[])
+            .is_ok());
+        assert!(restored
+            .argument_schema
+            .analyze(&["--new-option".into()], &[])
+            .is_err());
     }
 
     /// AC7b (design.md section 8): a slow-starting resident backend during
@@ -665,6 +709,7 @@ mod tests {
             worker_path: "unused".into(),
             python_path_entries: vec![],
             runtime_id: "old".into(),
+            argument_schema: crate::arguments::test_schema(),
         };
         let state = Arc::new(
             AppState::new(paths.binary_path.clone(), 1, None)
@@ -730,6 +775,117 @@ mod tests {
         // The same worker process still serves requests after the no-op.
         let pid_after = worker_pid(&manager, runtime_dir.path(), "noop-after").await;
         assert_eq!(pid_after, pid_before);
+    }
+
+    #[tokio::test]
+    async fn bounded_activation_reaps_partial_process_trees_before_restart() {
+        let Some(python) = resident_python() else {
+            return;
+        };
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let settings = runtime_dir.path().join("settings.json");
+        std::fs::write(&settings, r#"{"delays": {"worker-2": 30}}"#).unwrap();
+        let config = ResidentWorkerConfig {
+            python_path: python,
+            worker_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/resident_worker_start_lifecycle.py"),
+            python_path_entries: vec![],
+            generation_id: runtime_dir.path().to_str().unwrap().into(),
+            worker_id: "worker-1".into(),
+            expected_yt_dlp_version: "fixture-version".into(),
+            temp_dir: None,
+        };
+        let backend = Backend::Resident(Some(Arc::new(ResidentWorkerManager::for_pool_size(
+            config.clone(),
+            2,
+        ))));
+        assert!(matches!(
+            start_backend_bounded(&backend, Duration::from_secs(5)).await,
+            Activation::TimedOut
+        ));
+        assert!(runtime_dir.path().join("worker-1.ready").exists());
+        let root = AppState::new("unused".into(), 1, None);
+        stop_resident_backend(&backend, &root)
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(!root.shutdown.is_cancelled());
+        for worker in ["worker-1", "worker-2"] {
+            for suffix in ["pid", "child.pid"] {
+                let pid =
+                    std::fs::read_to_string(runtime_dir.path().join(format!("{worker}.{suffix}")))
+                        .unwrap();
+                assert!(
+                    !activation_process_exists(pid.trim()),
+                    "{worker}.{suffix} survived cleanup"
+                );
+            }
+            let heartbeat = runtime_dir.path().join(format!("{worker}.heartbeat"));
+            let stopped = std::fs::read(&heartbeat).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(std::fs::read(heartbeat).unwrap(), stopped);
+        }
+        // Model the old runtime becoming available after the cleanup gate:
+        // a fresh backend must be able to serve the following request.
+        std::fs::write(settings, "{}").unwrap();
+        let restored = ResidentWorkerManager::for_config(config);
+        restored.ensure_started().await.unwrap();
+        let response = restored.execute("after-rollback", vec![]).await.unwrap();
+        assert_eq!(response.exit_code, 0);
+        restored.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn activation_cleanup_failure_closes_admission_and_stays_failed() {
+        let Some(python) = resident_python() else {
+            return;
+        };
+        let runtime_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            runtime_dir.path().join("settings.json"),
+            r#"{"invalid_shutdown": true}"#,
+        )
+        .unwrap();
+        let backend = Backend::Resident(Some(Arc::new(ResidentWorkerManager::for_config(
+            ResidentWorkerConfig {
+                python_path: python,
+                worker_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/resident_worker_start_lifecycle.py"),
+                python_path_entries: vec![],
+                generation_id: runtime_dir.path().to_str().unwrap().into(),
+                worker_id: "worker-1".into(),
+                expected_yt_dlp_version: "fixture-version".into(),
+                temp_dir: None,
+            },
+        ))));
+        backend.start().await.unwrap();
+        let root = AppState::new("unused".into(), 1, None);
+        for _ in 0..2 {
+            let failure = stop_resident_backend(&backend, &root).await.err().unwrap();
+            assert_eq!(failure.code, "UPDATE_STOP_FAILURE");
+            assert!(root.shutdown.is_cancelled());
+            assert!(root.semaphore.is_closed());
+        }
+    }
+
+    fn activation_process_exists(pid: &str) -> bool {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        }
     }
 
     /// Locates a Python interpreter for resident-backend test setups.

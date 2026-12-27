@@ -1,0 +1,2661 @@
+{
+  "version": 1,
+  "allow_interspersed_args": true,
+  "options": [
+    {
+      "names": [
+        "--S-force",
+        "--format-sort-force"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--abort-on-error",
+        "--no-ignore-errors"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--abort-on-unavailable-fragments",
+        "--no-skip-unavailable-fragments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--add-chapters",
+        "--embed-chapters"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--add-headers"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--add-metadata",
+        "--embed-metadata"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--age-limit"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--alias"
+      ],
+      "nargs": 2,
+      "update": false,
+      "dynamic": true
+    },
+    {
+      "names": [
+        "--all-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--all-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--allow-dynamic-mpd",
+        "--no-ignore-dynamic-mpd"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--allow-unplayable-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ap-list-mso"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ap-mso"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ap-password"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ap-username"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--audio-format"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--audio-multistreams"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--audio-quality"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--autonumber-size"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--autonumber-start"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--batch-file",
+        "-a"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--bidi-workaround"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--break-match-filters"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--break-on-existing"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--break-on-reject"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--break-per-input"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--buffer-size"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--cache-dir"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--call-home"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--check-all-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--check-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--clean-info-json",
+        "--clean-infojson"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--client-certificate"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--client-certificate-key"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--client-certificate-password"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--cn-verification-proxy"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--color"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--compat-options"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--concat-playlist"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--concurrent-fragments",
+        "-N"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--config-locations"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": true
+    },
+    {
+      "names": [
+        "--console-title"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--continue",
+        "-c"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--convert-sub",
+        "--convert-subs",
+        "--convert-subtitles"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--convert-thumbnails"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--cookies"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--cookies-from-browser"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--date"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--dateafter"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--datebefore"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--default-search"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--download-archive"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--download-sections"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--downloader",
+        "--external-downloader"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--downloader-args",
+        "--external-downloader-args"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--dump-json",
+        "-j"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--dump-pages"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--dump-single-json",
+        "-J"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--dump-user-agent"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--embed-info-json"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--embed-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--embed-thumbnail"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--enable-file-urls"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--encoding"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--exec"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--exec-before-download"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--extract-audio",
+        "-x"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--extractor-args"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--extractor-descriptions"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--extractor-retries"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ffmpeg-location"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--file-access-retries"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--fixup"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--flat-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-download-archive",
+        "--force-write-archive",
+        "--force-write-download-archive"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-generic-extractor"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-ipv4",
+        "-4"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-ipv6",
+        "-6"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-keyframes-at-cuts"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--force-overwrites",
+        "--yes-overwrites"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--format",
+        "-f"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--format-sort",
+        "-S"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--format-sort-reset"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--fragment-retries"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--geo-bypass"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--geo-bypass-country"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--geo-bypass-ip-block"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--geo-verification-proxy"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-comments",
+        "--write-comments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-description"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-duration"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-filename"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-format"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-id"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-thumbnail"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-title",
+        "-e"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--get-url",
+        "-g"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--help",
+        "-h"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--hls-prefer-ffmpeg"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--hls-prefer-native"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--hls-split-discontinuity"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--hls-use-mpegts"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--http-chunk-size"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--id"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ies",
+        "--use-extractors"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ignore-config",
+        "--no-config"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ignore-dynamic-mpd",
+        "--no-allow-dynamic-mpd"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ignore-errors",
+        "-i"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--ignore-no-formats-error"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--impersonate"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--include-ads"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--js-runtimes"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--keep-fragments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--keep-video",
+        "-k"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--lazy-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--legacy-server-connect"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--limit-rate",
+        "--rate-limit",
+        "-r"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-extractors"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-formats",
+        "-F"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-formats-as-table"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-formats-old",
+        "--no-list-formats-as-table"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-impersonate-targets"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--list-thumbnails"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--live-from-start"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--load-info-json"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--load-pages"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--mark-watched"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--match-filters"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--match-title"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--max-downloads"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--max-filesize"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--max-sleep-interval"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--max-views"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--merge-output-format"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--metadata-from-title"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--min-filesize"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--min-sleep-interval",
+        "--sleep-interval"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--min-views"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--mtime"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--netrc",
+        "-n"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--netrc-cmd"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--netrc-location"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--newline"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-abort-on-error"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-abort-on-unavailable-fragments",
+        "--skip-unavailable-fragments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-add-chapters",
+        "--no-embed-chapters"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-add-metadata",
+        "--no-embed-metadata"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-allow-unplayable-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-audio-multistreams"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-batch-file"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-break-match-filters"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-break-on-existing"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-break-per-input"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-cache-dir"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-call-home"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-check-certificates"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-check-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-clean-info-json",
+        "--no-clean-infojson"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-colors",
+        "--no-colours"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-config-locations"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-continue"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-cookies"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-cookies-from-browser"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-download",
+        "--skip-download"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-download-archive"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-embed-info-json"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-embed-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-embed-thumbnail"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-exec"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-exec-before-download"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-flat-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-force-keyframes-at-cuts"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-force-overwrites"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-format-sort-force"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-geo-bypass"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-get-comments",
+        "--no-write-comments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-hls-split-discontinuity"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-hls-use-mpegts"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-ignore-no-formats-error"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-include-ads"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-js-runtimes"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-keep-fragments"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-keep-video"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-lazy-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-live-from-start"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-mark-watched"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-match-filters"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-mtime"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-overwrites",
+        "-w"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-part"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-playlist-reverse"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-plugin-dirs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-post-overwrites"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-prefer-avconv"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-prefer-ffmpeg"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-prefer-free-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-progress"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-quiet"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-remote-components"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-remove-chapters"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-resize-buffer"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-restrict-filenames"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-simulate"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-split-chapters",
+        "--no-split-tracks"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-sponskrub"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-sponskrub-cut"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-sponskrub-force"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-sponsorblock"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-update"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-video-multistreams"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-wait-for-video"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-warnings"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-windows-filenames"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-annotations"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-auto-subs",
+        "--no-write-automatic-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-description"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-info-json"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-playlist-metafiles"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-srt",
+        "--no-write-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-write-thumbnail"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-youtube-include-dash-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-youtube-include-hls-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-youtube-skip-dash-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--no-youtube-skip-hls-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--output",
+        "-o"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--output-na-placeholder"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--parse-metadata"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--part"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--password",
+        "-p"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--paths",
+        "-P"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--playlist-end"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--playlist-items",
+        "-I"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--playlist-random"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--playlist-reverse"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--playlist-start"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--plugin-dirs"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--post-overwrites"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--postprocessor-args",
+        "--ppa"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--prefer-avconv"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--prefer-ffmpeg"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--prefer-free-formats"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--prefer-insecure",
+        "--prefer-unsecure"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--preset-alias",
+        "-t"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": true
+    },
+    {
+      "names": [
+        "--print",
+        "-O"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--print-json"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--print-to-file"
+      ],
+      "nargs": 2,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--print-traffic"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--progress"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--progress-delta"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--progress-template"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--proxy"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--quiet",
+        "-q"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--recode-video"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--referer"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--reject-title"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--remote-components"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--remove-chapters"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--remux-video"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--replace-in-metadata"
+      ],
+      "nargs": 3,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--resize-buffer"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--restrict-filenames"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--retries",
+        "-R"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--retry-sleep"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--rm-cache-dir"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--simulate",
+        "-s"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--skip-playlist-after-errors"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sleep-requests"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sleep-subtitles"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--socket-timeout"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--source-address"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--split-chapters",
+        "--split-tracks"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponskrub"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponskrub-args"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponskrub-cut"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponskrub-force"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponskrub-location"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponsorblock-api"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponsorblock-chapter-title"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponsorblock-mark"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sponsorblock-remove"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--srt-langs",
+        "--sub-langs"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--sub-format"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--test"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--throttled-rate"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--trim-file-names",
+        "--trim-filenames"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--twofactor",
+        "-2"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--update",
+        "-U"
+      ],
+      "nargs": 0,
+      "update": true,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--update-to"
+      ],
+      "nargs": 1,
+      "update": true,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--use-postprocessor"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--user-agent"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--username",
+        "-u"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--verbose",
+        "-v"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--version"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--video-multistreams"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--video-password"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--wait-for-video"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--windows-filenames"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-all-thumbnails"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-annotations"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-auto-subs",
+        "--write-automatic-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-description"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-desktop-link"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-info-json"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-link"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-pages"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-playlist-metafiles"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-srt",
+        "--write-subs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-thumbnail"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-url-link"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--write-webloc-link"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--xattr",
+        "--xattrs"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--xattr-set-filesize"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--xff"
+      ],
+      "nargs": 1,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--yes-playlist"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--youtube-include-dash-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--youtube-include-hls-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--youtube-print-sig-code"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--youtube-skip-dash-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "--youtube-skip-hls-manifest"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    },
+    {
+      "names": [
+        "-C"
+      ],
+      "nargs": 0,
+      "update": false,
+      "dynamic": false
+    }
+  ]
+}

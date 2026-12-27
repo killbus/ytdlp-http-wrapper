@@ -1,12 +1,16 @@
 #![cfg(target_os = "linux")]
 //! Run explicitly with YTDLP_SMOKE_BINARY pointing to the official Linux onefile.
+#[path = "fixtures/arguments.rs"]
+mod arguments;
+use arguments::state as test_state;
+
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use ytdlp_http_wrapper::{executor, models::RunRequest, routes::AppState};
+use ytdlp_http_wrapper::{executor, models::RunRequest};
 
 #[tokio::test]
 #[ignore = "requires the official yt-dlp_linux artifact; see scripts/linux-smoke.sh"]
@@ -16,7 +20,7 @@ async fn real_onefile_timeout_reclaims_extraction(
         PathBuf::from(std::env::var_os("YTDLP_SMOKE_BINARY").ok_or("YTDLP_SMOKE_BINARY missing")?)
             .canonicalize()?;
     let parent = tempfile::tempdir()?;
-    let state = Arc::new(AppState::new(binary, 1, Some(parent.path().into())));
+    let state = Arc::new(test_state(binary, 1, Some(parent.path().into())));
     for _ in 0..3 {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/video", listener.local_addr()?);
