@@ -332,7 +332,10 @@ impl OnlineUpdater {
         let task = root.tasks.spawn(crate::supervisor::supervise(
             "runtime-update".to_owned(),
             args,
-            duration,
+            crate::supervisor::ExecutionBudget {
+                duration,
+                work_deadline: None,
+            },
             0,
             Arc::new(state),
             permit,

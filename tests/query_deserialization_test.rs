@@ -25,6 +25,7 @@ async fn test_get_run_deserialization() {
             .unwrap();
         assert_eq!(request.args, args, "{query}");
         assert_eq!(request.timeout_seconds, timeout_seconds, "{query}");
+        assert_eq!(request.work_timeout_seconds, None, "{query}");
     }
 }
 
@@ -34,6 +35,7 @@ async fn missing_args_and_invalid_timeout_are_bad_requests() {
         "/run?timeout_seconds=45",
         "/run",
         "/run?args=--update&timeout_seconds=invalid",
+        "/run?args=--version&work_timeout_seconds=invalid",
     ] {
         let (mut parts, ()) = Request::builder().uri(query).body(()).unwrap().into_parts();
         match Query::<RunRequest>::from_request_parts(&mut parts, &()).await {
@@ -45,4 +47,23 @@ async fn missing_args_and_invalid_timeout_are_bad_requests() {
             Ok(_) => panic!("invalid query was accepted: {query}"),
         }
     }
+}
+
+#[tokio::test]
+async fn explicit_work_budget_is_deserialized_by_get_and_post() {
+    let (mut parts, ()) = Request::builder()
+        .uri("/run?args=--version&timeout_seconds=120&work_timeout_seconds=60")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let Query(request) = Query::<RunRequest>::from_request_parts(&mut parts, &())
+        .await
+        .unwrap();
+    assert_eq!(request.args, vec!["--version"]);
+    assert_eq!(request.timeout_seconds, Some(120));
+    assert_eq!(request.work_timeout_seconds, Some(60));
+    let request: RunRequest =
+        serde_json::from_str(r#"{"args":["--version"],"work_timeout_seconds":2}"#).unwrap();
+    assert_eq!(request.timeout_seconds, None);
+    assert_eq!(request.work_timeout_seconds, Some(2));
 }

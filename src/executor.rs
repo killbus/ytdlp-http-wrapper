@@ -6,10 +6,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::backend::reside;
+use crate::backend::{reside, ResidentBudget};
 use crate::models::{ErrorResponse, RunRequest, RunResponse};
 use crate::routes::AppState;
-use crate::supervisor::supervise;
+use crate::supervisor::{supervise, ExecutionBudget};
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +87,98 @@ enum ExecuteBody {
 
 type ExecuteResponse = (StatusCode, Json<ExecuteBody>);
 
+async fn work_expired(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod work_budget_tests {
+    use super::*;
+    use crate::online_update::UpdateConfig;
+    use crate::runtime_installer::{RuntimeConfig, RuntimePaths};
+
+    #[tokio::test]
+    async fn work_budget_expires_while_waiting_for_runtime_lease() {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let config = RuntimeConfig {
+            libs_dir: temp.path().join("uncreated"),
+            plan_path: None,
+            yt_dlp_version: "fixture".into(),
+            python_release_tag: None,
+            python_request: None,
+            uv_path: "unused".into(),
+            worker_yt_dlp_version: None,
+        };
+        let paths = RuntimePaths {
+            binary_path: "unused".into(),
+            python_path: "unused".into(),
+            worker_path: "unused".into(),
+            python_path_entries: vec![],
+            runtime_id: "fixture".into(),
+        };
+        let state = Arc::new(
+            AppState::new(paths.binary_path.clone(), 1, Some(temp.path().into())).with_updates(
+                UpdateConfig {
+                    runtime: config,
+                    pool_size: 1,
+                    extra_python_paths: vec![],
+                    unsupported_reason: None,
+                },
+                paths,
+                "fixture".into(),
+            ),
+        );
+        let updater = state
+            .updater
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing updater"));
+        let lease = updater.active.clone().write_owned().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute(
+                RunRequest {
+                    args: vec!["--version".into()],
+                    timeout_seconds: Some(300),
+                    work_timeout_seconds: Some(1),
+                },
+                state.clone(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(body["exit_code"], -1);
+        assert_eq!(state.semaphore.available_permits(), 1);
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .unwrap_or_else(|error| panic!("{error}"))
+                .count(),
+            0
+        );
+        drop(lease);
+    }
+}
+
+fn work_timed_out() -> ExecuteResponse {
+    (
+        StatusCode::OK,
+        Json(ExecuteBody::Run(RunResponse {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+        })),
+    )
+}
+
 pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResponse {
     let next_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let request_id = format!("request-{next_id}");
@@ -104,7 +196,13 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
         return failure(StatusCode::UNPROCESSABLE_ENTITY, "ARG_REJECTED", message);
     }
     let duration = Duration::from_secs(payload.timeout_seconds.unwrap_or(30).clamp(1, 300));
+    let work_deadline = payload
+        .work_timeout_seconds
+        .map(|seconds| request_started + Duration::from_secs(seconds.clamp(1, 60)));
     if update_requested(&payload.args) {
+        if work_deadline.is_some() {
+            return failure(StatusCode::UNPROCESSABLE_ENTITY, "WORK_BUDGET_UNSUPPORTED", "work_timeout_seconds is only supported for ordinary execution, not runtime updates".into());
+        }
         if payload.args.len() != 1 || !matches!(payload.args[0].as_str(), "--update" | "-U") {
             return failure(StatusCode::UNPROCESSABLE_ENTITY, "UPDATE_ARGUMENTS", "Use --update or -U alone; combined update/download requests and --update-to are not supported".into());
         }
@@ -135,6 +233,8 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
     // The tracked supervisor owns this lease through process/temp cleanup.
     let runtime_lease = if let Some(updater) = &state.updater {
         Some(tokio::select! {
+            biased;
+            _ = work_expired(work_deadline) => return work_timed_out(),
             lease = updater.active.clone().read_owned() => lease,
             _ = state.shutdown.cancelled() => return failure(StatusCode::SERVICE_UNAVAILABLE, "SHUTTING_DOWN", "Service is shutting down".into()),
         })
@@ -145,7 +245,11 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
         .as_ref()
         .map_or(state, |lease| lease.state.clone());
     let queue_started = Instant::now();
-    let permit = match state.semaphore.clone().acquire_owned().await {
+    let permit = match tokio::select! {
+        biased;
+        _ = work_expired(work_deadline) => return work_timed_out(),
+        permit = state.semaphore.clone().acquire_owned() => permit,
+    } {
         Ok(permit) => permit,
         Err(_) => {
             let backend = state.backend.name();
@@ -165,22 +269,51 @@ pub async fn execute(payload: RunRequest, state: Arc<AppState>) -> impl IntoResp
         }
     };
     let queue_ms = queue_started.elapsed().as_millis() as u64;
+    if work_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        return work_timed_out();
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     // Absolute deadline anchored at request start: queue time counts against it
     // (reside hands the worker only the remaining duration).
-    let deadline = request_started + duration;
+    let deadline = work_deadline.map_or(request_started + duration, |work| {
+        work.min(request_started + duration)
+    });
     match state.backend.clone() {
         crate::backend::Backend::Cli => {
             let (s, id) = (state.clone(), request_id.clone());
             state.tasks.spawn(async move {
-                supervise(id, payload.args, duration, queue_ms, s, permit, sender).await;
+                supervise(
+                    id,
+                    payload.args,
+                    ExecutionBudget {
+                        duration,
+                        work_deadline,
+                    },
+                    queue_ms,
+                    s,
+                    permit,
+                    sender,
+                )
+                .await;
                 drop(runtime_lease);
             });
         }
         crate::backend::Backend::Resident(_) => {
             let (s, id) = (state.clone(), request_id.clone());
             state.tasks.spawn(async move {
-                reside(id, payload.args, deadline, queue_ms, s, permit, sender).await;
+                reside(
+                    id,
+                    payload.args,
+                    ResidentBudget {
+                        deadline,
+                        work_deadline,
+                    },
+                    queue_ms,
+                    s,
+                    permit,
+                    sender,
+                )
+                .await;
                 drop(runtime_lease);
             });
         }

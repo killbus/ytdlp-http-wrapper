@@ -3,6 +3,7 @@
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
+    response::IntoResponse,
 };
 use serde_json::Value;
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
+use ytdlp_http_wrapper::resident_worker_pool::SlotState;
 use ytdlp_http_wrapper::{
     backend::Backend,
     executor,
@@ -33,6 +35,349 @@ fn find_python() -> Option<PathBuf> {
             .filter(|status| status.success())
             .map(|_| PathBuf::from(candidate))
     })
+}
+
+#[derive(Clone)]
+struct StartupReceipt {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    signal_ms: Arc<std::sync::atomic::AtomicU64>,
+    spawn_pid: Arc<std::sync::atomic::AtomicU64>,
+    started: tokio::time::Instant,
+}
+impl std::io::Write for StartupReceipt {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut log = self
+            .bytes
+            .lock()
+            .map_err(|_| std::io::Error::other("receipt lock poisoned"))?;
+        log.extend_from_slice(bytes);
+        let text = String::from_utf8_lossy(&log);
+        if let Some(line) = text
+            .lines()
+            .find(|line| line.contains("resident startup spawned; beginning handshake"))
+        {
+            if let Some(pid) = line
+                .split("process_id=")
+                .nth(1)
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                let _ = self.spawn_pid.compare_exchange(
+                    0,
+                    pid,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+        if String::from_utf8_lossy(&log)
+            .contains("resident startup interrupted; beginning containment cleanup")
+        {
+            let _ = self.signal_ms.compare_exchange(
+                0,
+                self.started.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn new_startup_pid(receipt: &StartupReceipt) -> u32 {
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let pid = receipt.spawn_pid.load(std::sync::atomic::Ordering::SeqCst);
+            if pid != 0 {
+                return u32::try_from(pid).expect("OS child PID must fit u32");
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect(
+        "Rust owner must report spawned child before the work deadline; Python need not initialize",
+    )
+}
+
+fn startup_config(
+    python: PathBuf,
+    mode: &str,
+    pid_path: &Path,
+    temp: &Path,
+) -> ResidentWorkerConfig {
+    let mut cfg = runtime_fixture_config(python, "startup-fixture");
+    cfg.generation_id = format!("startup-proof:{mode}:{}", pid_path.display());
+    cfg.temp_dir = Some(temp.into());
+    cfg
+}
+
+#[tokio::test]
+async fn work_deadline_bounds_lazy_startup_of_absent_and_retired_slots() {
+    let python = find_python().expect("Python required for hermetic startup regression");
+    for retired in [false, true] {
+        let mut delays = vec!["delayed", "missing"];
+        if cfg!(unix) {
+            delays.push("missing-ignore-term");
+        }
+        for delay in delays {
+            let temp = tempfile::tempdir().unwrap();
+            let observations = tempfile::tempdir().unwrap();
+            let pid_path = observations.path().join("worker.pid");
+            let mode = if retired {
+                format!("{delay}-after-first")
+            } else {
+                delay.into()
+            };
+            let manager = Arc::new(ResidentWorkerManager::for_config(startup_config(
+                python.clone(),
+                &mode,
+                &pid_path,
+                temp.path(),
+            )));
+            let state = Arc::new(
+                AppState::new("unused".into(), 1, Some(temp.path().into()))
+                    .with_backend(Backend::Resident(Some(manager.clone()))),
+            );
+            if retired {
+                manager.ensure_started().await.unwrap();
+                let old_pid = wait_for_pid_file(&pid_path).await;
+                let response = executor::execute(
+                    RunRequest {
+                        args: vec!["crash:eof".into()],
+                        timeout_seconds: Some(30),
+                        work_timeout_seconds: None,
+                    },
+                    state.clone(),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(manager.pool().health().slots[0].state, SlotState::Retired);
+                assert!(!process_exists(old_pid));
+            }
+            let prior = manager.pool().health();
+            let receipt = StartupReceipt {
+                bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                signal_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                spawn_pid: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                started: tokio::time::Instant::now(),
+            };
+            let writer = receipt.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _logging = tracing::subscriber::set_default(subscriber);
+            let active_state = state.clone();
+            let active = tokio::spawn(async move {
+                executor::execute(
+                    RunRequest {
+                        args: vec!["probe".into()],
+                        timeout_seconds: Some(30),
+                        work_timeout_seconds: Some(1),
+                    },
+                    active_state,
+                )
+                .await
+                .into_response()
+            });
+            let pid = new_startup_pid(&receipt).await;
+            assert_eq!(state.semaphore.available_permits(), 0);
+            assert_eq!(manager.pool().health().slots[0].state, SlotState::Busy);
+            tokio::time::sleep_until(receipt.started + Duration::from_millis(1200)).await;
+            let signal_ms = receipt.signal_ms.load(std::sync::atomic::Ordering::SeqCst);
+            assert!((1000..1200).contains(&signal_ms), "startup must begin tracked cleanup at the explicit deadline; observed {signal_ms}ms");
+            if delay == "missing-ignore-term" {
+                assert!(
+                    !active.is_finished(),
+                    "ignored TERM must retain ownership throughout grace"
+                );
+                assert!(process_exists(pid));
+            }
+            if !active.is_finished() {
+                assert_eq!(
+                    state.semaphore.available_permits(),
+                    0,
+                    "permit must remain held during startup containment"
+                );
+                assert_eq!(manager.pool().health().slots[0].state, SlotState::Busy);
+            }
+            let response = timeout(Duration::from_secs(5), active)
+                .await
+                .unwrap()
+                .unwrap();
+            let elapsed_ms = receipt.started.elapsed().as_millis() as u64;
+            assert!(
+                elapsed_ms - signal_ms < 5000,
+                "cleanup must settle within five seconds of the signal"
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let payload: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(payload["code"], "WORKER_POOL_SATURATED");
+            assert_eq!(state.semaphore.available_permits(), 1);
+            assert!(
+                !process_exists(pid),
+                "started child must be reaped before the permit/result is returned"
+            );
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+            let final_health = manager.pool().health();
+            assert_eq!(
+                final_health.slots, prior.slots,
+                "expired startup must preserve Retired/Absent"
+            );
+            assert_eq!(
+                final_health.replacements, prior.replacements,
+                "expired request cannot warm a replacement"
+            );
+            assert_eq!(final_health.retires, prior.retires);
+            eprintln!("W1 retired={retired} mode={delay} signal_ms={signal_ms} observed_result_ms={elapsed_ms} replacements={} permits=1 child_reaped=true temp_entries=0", final_health.replacements);
+            manager.pool().shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn absent_work_field_preserves_legacy_lazy_startup_budget_and_warm_replacement() {
+    let python = find_python().expect("Python required for legacy startup regression");
+    for execution in [1, 30] {
+        let temp = tempfile::tempdir().unwrap();
+        let observations = tempfile::tempdir().unwrap();
+        let pid_path = observations.path().join("worker.pid");
+        let manager = Arc::new(ResidentWorkerManager::for_config(startup_config(
+            python.clone(),
+            "delayed",
+            &pid_path,
+            temp.path(),
+        )));
+        let state = Arc::new(
+            AppState::new("unused".into(), 1, Some(temp.path().into()))
+                .with_backend(Backend::Resident(Some(manager.clone()))),
+        );
+        let started = tokio::time::Instant::now();
+        let active_state = state.clone();
+        let active = tokio::spawn(async move {
+            executor::execute(
+                RunRequest {
+                    args: vec!["legacy".into()],
+                    timeout_seconds: Some(execution),
+                    work_timeout_seconds: None,
+                },
+                active_state,
+            )
+            .await
+            .into_response()
+        });
+        tokio::time::sleep_until(started + Duration::from_millis(1200)).await;
+        assert!(
+            !active.is_finished(),
+            "old no-work-field startup must not be reinterpreted as a one-second total deadline"
+        );
+        assert_eq!(state.semaphore.available_permits(), 0);
+        let response = timeout(Duration::from_secs(5), active)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if execution == 1 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(manager.pool().health().slots[0].state, SlotState::Idle);
+        assert_eq!(manager.pool().health().replacements, 1);
+        assert_eq!(state.semaphore.available_permits(), 1);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        manager.pool().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn queued_resident_work_expiry_never_spawns_an_absent_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let observations = tempfile::tempdir().unwrap();
+    let pid_path = observations.path().join("worker.pid");
+    let manager = Arc::new(ResidentWorkerManager::for_config(startup_config(
+        find_python().expect("Python required"),
+        "missing",
+        &pid_path,
+        temp.path(),
+    )));
+    let state = Arc::new(
+        AppState::new("unused".into(), 1, Some(temp.path().into()))
+            .with_backend(Backend::Resident(Some(manager.clone()))),
+    );
+    let held = state.semaphore.clone().acquire_owned().await.unwrap();
+    let response = timeout(
+        Duration::from_secs(2),
+        executor::execute(
+            RunRequest {
+                args: vec!["probe".into()],
+                timeout_seconds: Some(30),
+                work_timeout_seconds: Some(1),
+            },
+            state.clone(),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!pid_path.exists());
+    assert_eq!(manager.pool().health().slots[0].state, SlotState::Absent);
+    assert_eq!(manager.pool().health().replacements, 0);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert_eq!(state.semaphore.available_permits(), 0);
+    drop(held);
+    assert_eq!(state.semaphore.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn explicit_work_budget_allows_startup_and_reuses_only_a_ready_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let observations = tempfile::tempdir().unwrap();
+    let pid_path = observations.path().join("worker.pid");
+    let manager = Arc::new(ResidentWorkerManager::for_config(startup_config(
+        find_python().expect("Python required"),
+        "normal",
+        &pid_path,
+        temp.path(),
+    )));
+    let state = Arc::new(
+        AppState::new("unused".into(), 1, Some(temp.path().into()))
+            .with_backend(Backend::Resident(Some(manager.clone()))),
+    );
+    for budget in [3, 1] {
+        let response = timeout(
+            Duration::from_secs(5),
+            executor::execute(
+                RunRequest {
+                    args: vec!["ready".into()],
+                    timeout_seconds: Some(30),
+                    work_timeout_seconds: Some(budget),
+                },
+                state.clone(),
+            ),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(manager.pool().health().slots[0].state, SlotState::Idle);
+        assert_eq!(manager.pool().health().replacements, 1);
+        assert_eq!(state.semaphore.available_permits(), 1);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+    manager.pool().shutdown().await.unwrap();
 }
 
 fn fixture_path() -> PathBuf {
@@ -233,6 +578,7 @@ async fn resident_backend_client_cancellation_retires_the_active_worker() {
             // Far longer than the test's own bound: if cancellation is not
             // observed, the request would run for two minutes.
             timeout_seconds: Some(120),
+            work_timeout_seconds: None,
         },
         state.clone(),
     ));

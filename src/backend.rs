@@ -17,6 +17,11 @@ use crate::supervisor::Failure;
 
 pub(crate) type Reply = crate::supervisor::Reply;
 
+pub(crate) struct ResidentBudget {
+    pub deadline: Instant,
+    pub work_deadline: Option<Instant>,
+}
+
 /// Selected backend (an enum so it clones cheaply across the HTTP layer).
 /// `None` inside `Resident` means its workers failed to start: requests are
 /// rejected with 503 rather than falling back to the CLI backend.
@@ -154,7 +159,7 @@ impl Backend {
 pub(crate) async fn reside(
     request_id: String,
     args: Vec<String>,
-    deadline: Instant,
+    budget: ResidentBudget,
     queue_ms: u64,
     state: std::sync::Arc<AppState>,
     permit: OwnedSemaphorePermit,
@@ -180,7 +185,7 @@ pub(crate) async fn reside(
         Backend::Resident(Some(manager)) => {
             let pool = manager.pool();
             let result =
-                dispatch_with_cancellation(pool, &request_id, args, deadline, &state, &mut reply)
+                dispatch_with_cancellation(pool, &request_id, args, budget, &state, &mut reply)
                     .await;
             (manager.generation_id(), pool.capacity(), result)
         }
@@ -231,12 +236,18 @@ async fn dispatch_with_cancellation(
     pool: &ResidentWorkerPool,
     request_id: &str,
     args: Vec<String>,
-    deadline: Instant,
+    budget: ResidentBudget,
     state: &std::sync::Arc<AppState>,
     reply: &mut oneshot::Sender<Reply>,
 ) -> Reply {
     let cancel = CancellationToken::new();
-    let dispatch = pool.dispatch_with_cancellation(request_id, args, deadline, cancel.clone());
+    let dispatch = pool.dispatch_with_work_deadline(
+        request_id,
+        args,
+        budget.deadline,
+        budget.work_deadline,
+        cancel.clone(),
+    );
     tokio::pin!(dispatch);
 
     let result = tokio::select! {

@@ -16,6 +16,7 @@ const STARTUP_ID: &str = "startup";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLATION_GRACE: Duration = Duration::from_millis(500);
+const TERMINATION_GRACE: Duration = Duration::from_secs(3);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DIAGNOSTIC_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RESULT_STREAM_BYTES: usize = 10 * 1024 * 1024;
@@ -137,8 +138,63 @@ fn retires_on(error: &ResidentWorkerError) -> bool {
     code == "WORKER_PROTOCOL_FAILURE" || code == "WORKER_OUTPUT_LIMIT"
 }
 
+#[cfg(test)]
+mod startup_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_startup_deadline_rejects_before_spawn() {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let cfg = ResidentWorkerConfig {
+            python_path: temp.path().join("missing-executable"),
+            worker_path: "unused".into(),
+            python_path_entries: vec![],
+            generation_id: "unused".into(),
+            worker_id: "unused".into(),
+            expected_yt_dlp_version: "unused".into(),
+            temp_dir: Some(temp.path().into()),
+        };
+        let result = ResidentWorker::start_with_work_deadline(
+            cfg,
+            Some(tokio::time::Instant::now()),
+            CancellationToken::new(),
+        )
+        .await;
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("expired startup unexpectedly succeeded"));
+        assert_eq!(error.code(), "WORKER_STARTUP_TIMEOUT");
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .unwrap_or_else(|error| panic!("{error}"))
+                .count(),
+            0
+        );
+    }
+}
+
 impl ResidentWorker {
     pub async fn start(config: ResidentWorkerConfig) -> Result<Self, ResidentWorkerError> {
+        Self::start_with_work_deadline(config, None, CancellationToken::new()).await
+    }
+
+    pub(crate) async fn start_with_work_deadline(
+        config: ResidentWorkerConfig,
+        deadline: Option<tokio::time::Instant>,
+        cancel: CancellationToken,
+    ) -> Result<Self, ResidentWorkerError> {
+        if cancel.is_cancelled() {
+            return Err(err(
+                "WORKER_CANCELLED",
+                "resident startup cancelled before spawn",
+            ));
+        }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(err(
+                "WORKER_STARTUP_TIMEOUT",
+                "resident work deadline expired before spawn",
+            ));
+        }
         let python_path = join_python_path(&config.python_path_entries)?;
         let mut command = CommandWrap::with_new(&config.python_path, |command| {
             command
@@ -153,6 +209,20 @@ impl ResidentWorker {
             }
         });
         wrap_contained(&mut command);
+        // Configuration/path preparation must not let an already-expired work
+        // slip through to spawn after the entry check above.
+        if cancel.is_cancelled() {
+            return Err(err(
+                "WORKER_CANCELLED",
+                "resident startup cancelled before spawn",
+            ));
+        }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(err(
+                "WORKER_STARTUP_TIMEOUT",
+                "resident work deadline expired before spawn",
+            ));
+        }
         fn piped<E>(pipe: Option<E>, name: &str) -> Result<E, ResidentWorkerError> {
             pipe.ok_or_else(|| serr(format!("worker {name} was not piped")))
         }
@@ -176,10 +246,37 @@ impl ResidentWorker {
             healthy: true,
             temp_dir: config.temp_dir,
         };
-        if let Err(error) = worker.handshake(&config.expected_yt_dlp_version).await {
+        if let Some(process_id) = worker.process_id() {
+            tracing::info!(worker_id = %worker.worker_id, process_id, "resident startup spawned; beginning handshake");
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(err("WORKER_CANCELLED", "resident startup cancelled during handshake")),
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(err("WORKER_STARTUP_TIMEOUT", "resident work deadline expired during handshake")),
+            result = worker.handshake(&config.expected_yt_dlp_version) => result,
+        };
+        if let Err(error) = result {
+            tracing::info!(worker_id = %worker.worker_id, reason = error.code(), "resident startup interrupted; beginning containment cleanup");
             return Err(worker.terminate_preserving(error).await);
         }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(worker.retire_expired_startup().await);
+        }
         Ok(worker)
+    }
+
+    pub(crate) async fn retire_expired_startup(&mut self) -> ResidentWorkerError {
+        self.healthy = false;
+        self.terminate_preserving(err(
+            "WORKER_STARTUP_TIMEOUT",
+            "resident work deadline expired before dispatch",
+        ))
+        .await
     }
 
     pub fn process_id(&self) -> Option<u32> {
@@ -256,17 +353,30 @@ impl ResidentWorker {
             // Always retired: the adapter cannot prove cancel-frame completion.
             Err(cancelled) => {
                 self.healthy = false;
-                let cancel_sent = self.send_empty(MessageType::Cancel, request_id).await;
-                if cancel_sent.is_ok() {
-                    let grace = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", false);
-                    let _ = timeout(CANCELLATION_GRACE, grace).await;
-                }
+                // A partially written Run frame can fill stdin when the worker
+                // stops reading. Bound the cancel write as well as its reply,
+                // and count this cooperative exchange against TERM grace.
+                let grace_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+                let _ = timeout(CANCELLATION_GRACE, async {
+                    if self
+                        .send_empty(MessageType::Cancel, request_id)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = self
+                            .recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", false)
+                            .await;
+                    }
+                })
+                .await;
                 let (code, message) = if cancelled {
                     ("WORKER_CANCELLED", CANCELLED)
                 } else {
                     ("WORKER_TIMEOUT", TIMED_OUT)
                 };
-                let preserved = self.terminate_preserving(err(code, message)).await;
+                let preserved = self
+                    .terminate_preserving_before(err(code, message), grace_deadline)
+                    .await;
                 if cancelled && preserved.code() == "WORKER_CANCELLED" {
                     Ok(RunResponse {
                         exit_code: -1,
@@ -468,7 +578,16 @@ impl ResidentWorker {
     }
 
     async fn terminate_preserving(&mut self, original: ResidentWorkerError) -> ResidentWorkerError {
-        match self.terminate().await {
+        self.terminate_preserving_before(original, tokio::time::Instant::now() + TERMINATION_GRACE)
+            .await
+    }
+
+    async fn terminate_preserving_before(
+        &mut self,
+        original: ResidentWorkerError,
+        grace_deadline: tokio::time::Instant,
+    ) -> ResidentWorkerError {
+        match self.terminate(grace_deadline).await {
             Ok(()) => original,
             Err(cleanup) => terr(format!(
                 "original failure: {original}; containment failure: {cleanup}"
@@ -476,12 +595,17 @@ impl ResidentWorker {
         }
     }
 
-    async fn terminate(&mut self) -> Result<(), ResidentWorkerError> {
+    async fn terminate(
+        &mut self,
+        grace_deadline: tokio::time::Instant,
+    ) -> Result<(), ResidentWorkerError> {
+        #[cfg(not(unix))]
+        let _ = grace_deadline;
         #[cfg(unix)]
         send_sigterm_ignoring_esrch(&mut *self.child).map_err(terr)?;
         #[cfg(unix)]
         if matches!(
-            timeout(SHUTDOWN_TIMEOUT, wait_reaped(&mut *self.child, self.pgid)).await,
+            tokio::time::timeout_at(grace_deadline, wait_reaped(&mut *self.child, self.pgid)).await,
             Ok(Ok(()))
         ) {
             return Ok(());
