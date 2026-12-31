@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::time::{timeout, Duration};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,7 @@ const STARTUP_ID: &str = "startup";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLATION_GRACE: Duration = Duration::from_millis(500);
+const TERMINATION_GRACE: Duration = Duration::from_secs(3);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DIAGNOSTIC_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RESULT_STREAM_BYTES: usize = 10 * 1024 * 1024;
@@ -140,19 +141,114 @@ fn retires_on(error: &ResidentWorkerError) -> bool {
     code == "WORKER_PROTOCOL_FAILURE" || code == "WORKER_OUTPUT_LIMIT"
 }
 
+async fn recv_typed_from<P, R, D>(
+    stdout: &mut R,
+    stderr: &mut D,
+    diagnostics: &mut Vec<u8>,
+    error_code: &'static str,
+    allow_stderr_eof: bool,
+) -> Result<Option<TypedFrame<P>>, ResidentWorkerError>
+where
+    P: DeserializeOwned,
+    R: AsyncRead + Unpin,
+    D: AsyncRead + Unpin,
+{
+    let mut diagnostic = [0_u8; 8192];
+    // A clean shutdown can close stderr between any two stdout reads. Retain
+    // this decoder's prefix/payload progress when continuing after that EOF.
+    let frame = read_typed_frame(stdout);
+    tokio::pin!(frame);
+    tokio::select! {
+        biased;
+        result = stderr.read(&mut diagnostic) => {
+            let size = result.map_err(|error| err(error_code, error))?;
+            if size == 0 && allow_stderr_eof {
+                return frame
+                    .await
+                    .map_err(|error| err(error_code, error));
+            }
+            append_diagnostics(diagnostics, &diagnostic[..size]);
+            let message = match size {
+                0 => "worker closed stderr before completing the protocol exchange",
+                _ => "worker wrote diagnostics during the protocol exchange",
+            };
+            Err(err(error_code, message))
+        }
+        result = &mut frame => {
+            result.map_err(|error| err(error_code, error))
+        }
+    }
+}
+
+fn append_diagnostics(diagnostics: &mut Vec<u8>, bytes: &[u8]) {
+    let remaining = MAX_DIAGNOSTIC_BYTES.saturating_sub(diagnostics.len());
+    diagnostics.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+}
+
+#[cfg(test)]
+mod startup_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_startup_deadline_rejects_before_spawn() {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let cfg = ResidentWorkerConfig {
+            python_path: temp.path().join("missing-executable"),
+            worker_path: "unused".into(),
+            python_path_entries: vec![],
+            generation_id: "unused".into(),
+            worker_id: "unused".into(),
+            expected_yt_dlp_version: "unused".into(),
+            temp_dir: Some(temp.path().into()),
+        };
+        let result = ResidentWorker::start_with_work_deadline(
+            cfg,
+            Some(tokio::time::Instant::now()),
+            CancellationToken::new(),
+        )
+        .await;
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("expired startup unexpectedly succeeded"));
+        assert_eq!(error.code(), "WORKER_STARTUP_TIMEOUT");
+        assert_eq!(
+            std::fs::read_dir(temp.path())
+                .unwrap_or_else(|error| panic!("{error}"))
+                .count(),
+            0
+        );
+    }
+}
+
 impl ResidentWorker {
     pub async fn start(config: ResidentWorkerConfig) -> Result<Self, ResidentWorkerError> {
         Self::start_with_cancellation(config, CancellationToken::new()).await
     }
 
-    /// Cancellation interrupts the handshake, then waits for containment
-    /// cleanup. The pool owns this future until it returns.
+    /// Keep the pool-owned startup future alive through cancellation cleanup.
     pub(crate) async fn start_with_cancellation(
         config: ResidentWorkerConfig,
         cancel: CancellationToken,
     ) -> Result<Self, ResidentWorkerError> {
+        Self::start_with_work_deadline(config, None, cancel).await
+    }
+
+    pub(crate) async fn start_with_work_deadline(
+        config: ResidentWorkerConfig,
+        deadline: Option<tokio::time::Instant>,
+        cancel: CancellationToken,
+    ) -> Result<Self, ResidentWorkerError> {
         if cancel.is_cancelled() {
-            return Err(err("WORKER_CANCELLED", "worker startup was cancelled"));
+            return Err(err(
+                "WORKER_CANCELLED",
+                "resident startup cancelled before spawn",
+            ));
+        }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(err(
+                "WORKER_STARTUP_TIMEOUT",
+                "resident work deadline expired before spawn",
+            ));
         }
         let python_path = join_python_path(&config.python_path_entries)?;
         let mut command = CommandWrap::with_new(&config.python_path, |command| {
@@ -168,6 +264,20 @@ impl ResidentWorker {
             }
         });
         wrap_contained(&mut command);
+        // Configuration/path preparation must not let an already-expired work
+        // slip through to spawn after the entry check above.
+        if cancel.is_cancelled() {
+            return Err(err(
+                "WORKER_CANCELLED",
+                "resident startup cancelled before spawn",
+            ));
+        }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(err(
+                "WORKER_STARTUP_TIMEOUT",
+                "resident work deadline expired before spawn",
+            ));
+        }
         fn piped<E>(pipe: Option<E>, name: &str) -> Result<E, ResidentWorkerError> {
             pipe.ok_or_else(|| serr(format!("worker {name} was not piped")))
         }
@@ -194,15 +304,37 @@ impl ResidentWorker {
             healthy: true,
             temp_dir: config.temp_dir,
         };
-        let handshake = tokio::select! {
+        if let Some(process_id) = worker.process_id() {
+            tracing::info!(worker_id = %worker.worker_id, process_id, "resident startup spawned; beginning handshake");
+        }
+        let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(err("WORKER_CANCELLED", "worker startup was cancelled")),
+            _ = cancel.cancelled() => Err(err("WORKER_CANCELLED", "resident startup cancelled during handshake")),
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(err("WORKER_STARTUP_TIMEOUT", "resident work deadline expired during handshake")),
             result = worker.handshake(&config.expected_yt_dlp_version) => result,
         };
-        if let Err(error) = handshake {
+        if let Err(error) = result {
+            tracing::info!(worker_id = %worker.worker_id, reason = error.code(), "resident startup interrupted; beginning containment cleanup");
             return Err(worker.terminate_preserving(error).await);
         }
+        if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+            return Err(worker.retire_expired_startup().await);
+        }
         Ok(worker)
+    }
+
+    pub(crate) async fn retire_expired_startup(&mut self) -> ResidentWorkerError {
+        self.healthy = false;
+        self.terminate_preserving(err(
+            "WORKER_STARTUP_TIMEOUT",
+            "resident work deadline expired before dispatch",
+        ))
+        .await
     }
 
     pub fn process_id(&self) -> Option<u32> {
@@ -279,17 +411,30 @@ impl ResidentWorker {
             // Always retired: the adapter cannot prove cancel-frame completion.
             Err(cancelled) => {
                 self.healthy = false;
-                let cancel_sent = self.send_empty(MessageType::Cancel, request_id).await;
-                if cancel_sent.is_ok() {
-                    let grace = self.recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", false);
-                    let _ = timeout(CANCELLATION_GRACE, grace).await;
-                }
+                // A partially written Run frame can fill stdin when the worker
+                // stops reading. Bound the cancel write as well as its reply,
+                // and count this cooperative exchange against TERM grace.
+                let grace_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+                let _ = timeout(CANCELLATION_GRACE, async {
+                    if self
+                        .send_empty(MessageType::Cancel, request_id)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = self
+                            .recv_typed::<Value>("WORKER_PROTOCOL_FAILURE", false)
+                            .await;
+                    }
+                })
+                .await;
                 let (code, message) = if cancelled {
                     ("WORKER_CANCELLED", CANCELLED)
                 } else {
                     ("WORKER_TIMEOUT", TIMED_OUT)
                 };
-                let preserved = self.terminate_preserving(err(code, message)).await;
+                let preserved = self
+                    .terminate_preserving_before(err(code, message), grace_deadline)
+                    .await;
                 if cancelled && preserved.code() == "WORKER_CANCELLED" {
                     Ok(RunResponse {
                         exit_code: -1,
@@ -468,37 +613,31 @@ impl ResidentWorker {
         error_code: &'static str,
         allow_stderr_eof: bool,
     ) -> Result<Option<TypedFrame<P>>, ResidentWorkerError> {
-        let mut diagnostic = [0_u8; 8192];
-        tokio::select! {
-            biased;
-            result = self.stderr.read(&mut diagnostic) => {
-                let size = result.map_err(|error| err(error_code, error))?;
-                if size == 0 && allow_stderr_eof {
-                    return read_typed_frame(&mut self.stdout)
-                        .await
-                        .map_err(|error| err(error_code, error));
-                }
-                self.append_diagnostics(&diagnostic[..size]);
-                let message = match size {
-                    0 => "worker closed stderr before completing the protocol exchange",
-                    _ => "worker wrote diagnostics during the protocol exchange",
-                };
-                Err(err(error_code, message))
-            }
-            result = read_typed_frame(&mut self.stdout) => {
-                result.map_err(|error| err(error_code, error))
-            }
-        }
+        recv_typed_from(
+            &mut self.stdout,
+            &mut self.stderr,
+            &mut self.diagnostics,
+            error_code,
+            allow_stderr_eof,
+        )
+        .await
     }
 
     fn append_diagnostics(&mut self, bytes: &[u8]) {
-        let remaining = MAX_DIAGNOSTIC_BYTES.saturating_sub(self.diagnostics.len());
-        self.diagnostics
-            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        append_diagnostics(&mut self.diagnostics, bytes);
     }
 
     async fn terminate_preserving(&mut self, original: ResidentWorkerError) -> ResidentWorkerError {
-        match self.terminate().await {
+        self.terminate_preserving_before(original, tokio::time::Instant::now() + TERMINATION_GRACE)
+            .await
+    }
+
+    async fn terminate_preserving_before(
+        &mut self,
+        original: ResidentWorkerError,
+        grace_deadline: tokio::time::Instant,
+    ) -> ResidentWorkerError {
+        match self.terminate(grace_deadline).await {
             Ok(()) => original,
             Err(cleanup) => terr(format!(
                 "original failure: {original}; containment failure: {cleanup}"
@@ -506,7 +645,12 @@ impl ResidentWorker {
         }
     }
 
-    async fn terminate(&mut self) -> Result<(), ResidentWorkerError> {
+    async fn terminate(
+        &mut self,
+        grace_deadline: tokio::time::Instant,
+    ) -> Result<(), ResidentWorkerError> {
+        #[cfg(not(unix))]
+        let _ = grace_deadline;
         self.healthy = false;
         if self.reaped {
             return Ok(());
@@ -519,7 +663,7 @@ impl ResidentWorker {
         send_sigterm_ignoring_esrch(&mut **child).map_err(terr)?;
         #[cfg(unix)]
         if matches!(
-            timeout(SHUTDOWN_TIMEOUT, wait_reaped(&mut **child, self.pgid)).await,
+            tokio::time::timeout_at(grace_deadline, wait_reaped(&mut **child, self.pgid)).await,
             Ok(Ok(()))
         ) {
             self.reaped = true;
@@ -599,6 +743,118 @@ mod tests {
     use crate::worker_protocol::{read_frame, write_typed_frame, MessageType};
     use serde_json::{json, Map};
     use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct SplitReadState {
+        paused: bool,
+        released: bool,
+    }
+
+    struct SplitFrameReader {
+        bytes: Vec<u8>,
+        position: usize,
+        pause_at: usize,
+        state: std::sync::Arc<std::sync::Mutex<SplitReadState>>,
+    }
+
+    impl tokio::io::AsyncRead for SplitFrameReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut state = self.state.lock().unwrap();
+            if self.position == self.pause_at && !state.released {
+                state.paused = true;
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            let end = if state.released {
+                self.bytes.len()
+            } else {
+                self.pause_at
+            };
+            drop(state);
+            let count = buffer.remaining().min(end - self.position);
+            buffer.put_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct EofAfterSplit(std::sync::Arc<std::sync::Mutex<SplitReadState>>);
+
+    impl tokio::io::AsyncRead for EofAfterSplit {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if state.paused {
+                state.released = true;
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    async fn shutdown_ack_after_split(pause_at: usize) {
+        let encoded = serde_json::to_vec(
+            &crate::worker_protocol::Frame::new(
+                MessageType::Result,
+                "shutdown",
+                json!({"shutdown": true}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut bytes = (encoded.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&encoded);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(SplitReadState::default()));
+        let mut stdout = SplitFrameReader {
+            bytes,
+            position: 0,
+            pause_at,
+            state: state.clone(),
+        };
+        let mut stderr = EofAfterSplit(state.clone());
+        let mut diagnostics = Vec::new();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::recv_typed_from::<serde_json::Value, _, _>(
+                &mut stdout,
+                &mut stderr,
+                &mut diagnostics,
+                "WORKER_PROTOCOL_FAILURE",
+                true,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("split at {pause_at}: {error}"))
+        .unwrap();
+        reply.validate_request_id("shutdown").unwrap();
+        assert_eq!(reply.message_type, MessageType::Result);
+        assert_eq!(reply.payload, json!({"shutdown": true}));
+        assert!(state.lock().unwrap().released);
+        assert!(diagnostics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stderr_eof_preserves_shutdown_frame_prefix_progress() {
+        for pause_at in 1..=3 {
+            shutdown_ack_after_split(pause_at).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_eof_preserves_shutdown_frame_payload_progress() {
+        for pause_at in [4, 5, 32] {
+            shutdown_ack_after_split(pause_at).await;
+        }
+    }
 
     #[cfg(windows)]
     #[tokio::test]

@@ -36,6 +36,18 @@ queue time. Allow up to 5 seconds extra for Unix termination, plus filesystem
 cleanup and response delivery; logs include cleanup time. Filesystem stalls are
 not a hard bounded operation.
 
+Ordinary execution can opt into `work_timeout_seconds` (clamped 1–60 seconds),
+an additional absolute deadline from request start that includes runtime leases,
+the admission queue and output collection. It does not reinterpret
+`timeout_seconds`. Pre-admission expiry returns HTTP200/exit_code=-1; running
+resident expiry retains the existing infrastructure-error response mapping.
+Expiry before execution cannot start a process; expiry during
+execution uses the same cleanup owner. Resident cancellation bounds both the
+cancel-frame write and reply within 500 ms, counting that exchange against the
+three-second graceful termination budget, followed by at most two seconds of
+forced process cleanup. A non-reading worker cannot keep cleanup waiting on its
+stdin pipe indefinitely.
+
 ## Container settings and capacity
 
 `compose.yaml` provides `/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777`, four

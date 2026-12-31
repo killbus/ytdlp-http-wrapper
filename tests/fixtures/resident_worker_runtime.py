@@ -55,6 +55,25 @@ def report_pid(args: list[str]) -> None:
 
 
 worker_id = os.environ["YTDLP_WORKER_ID"]
+generation_id = os.environ["YTDLP_GENERATION_ID"]
+if generation_id.startswith("startup-proof:"):
+    # Ordinary-executor startup tests observe the OS child BEFORE Hello, using
+    # a private test path. No production worker behavior depends on this.
+    mode, pid_path = generation_id[len("startup-proof:"):].split(":", 1)
+    first_start = not os.path.exists(pid_path)
+    with open(pid_path, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+    if mode.endswith("-after-first"):
+        mode = "normal" if first_start else mode.removesuffix("-after-first")
+    if mode == "delayed":
+        time.sleep(2.0)
+    elif mode == "missing":
+        time.sleep(60)
+    elif mode == "missing-ignore-term":
+        if os.name == "posix":
+            import signal
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
 if worker_id == "slow-start" or os.environ.get("YTDLP_GENERATION_ID") == "slow-start-pool":
     # Delay hello so both boot and lazy replacement pay the handshake cost.
     time.sleep(2.0)

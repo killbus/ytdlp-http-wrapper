@@ -43,6 +43,61 @@ fn runtime_fixture_path() -> PathBuf {
     fixture_path().join("resident_worker_runtime.py")
 }
 
+#[tokio::test]
+async fn resident_cancellation_and_timeout_bound_a_blocked_cancel_write() {
+    use tokio_util::sync::CancellationToken;
+    let python = find_python().expect("Python required for the non-reading worker fixture");
+    for caller_cancel in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = config(python.clone());
+        cfg.worker_path = fixture_path().join("resident_worker_nonreading.py");
+        cfg.temp_dir = Some(temp.path().into());
+        let mut worker = ResidentWorker::start(cfg).await.unwrap();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let cancellation = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if caller_cancel {
+                trigger.cancel();
+            }
+        });
+        let started = tokio::time::Instant::now();
+        // Larger than an OS pipe, below the protocol's maximum frame size. The
+        // in-flight Run is interrupted mid-write, so Cancel also backpressures.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.execute_with_cancellation(
+                "blocked-run",
+                vec!["x".repeat(1024 * 1024)],
+                if caller_cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(200)
+                },
+                cancel,
+            ),
+        )
+        .await
+        .expect("cancel/deadline must not wait indefinitely for stdin");
+        cancellation.await.unwrap();
+        if caller_cancel {
+            assert_eq!(result.unwrap().exit_code, -1);
+        } else {
+            assert_eq!(
+                result.err().expect("deadline must return a timeout").code(),
+                "WORKER_TIMEOUT"
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!worker.is_healthy());
+        assert!(
+            worker.process_id().is_none(),
+            "leader must be reaped before settlement"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}
+
 fn config(python: PathBuf) -> ResidentWorkerConfig {
     ResidentWorkerConfig {
         python_path: python,

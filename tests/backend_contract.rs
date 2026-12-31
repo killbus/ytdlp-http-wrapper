@@ -157,6 +157,7 @@ async fn dispatch(state: Arc<AppState>, args: Vec<String>, seconds: u64) -> Disp
         RunRequest {
             args,
             timeout_seconds: Some(seconds),
+            work_timeout_seconds: None,
         },
         state,
     )

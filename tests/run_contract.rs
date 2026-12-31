@@ -21,6 +21,29 @@ fn app() -> axum::Router {
     )))
 }
 
+#[tokio::test]
+async fn work_budget_is_rejected_for_updates_without_admitting_a_process() {
+    for alias in ["--update", "-U"] {
+        let state = Arc::new(test_state(PathBuf::from("non-existent-yt-dlp"), 1, None));
+        let response = routes::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"args":[alias],"work_timeout_seconds":60}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body(response).await["code"], "WORK_BUDGET_UNSUPPORTED");
+        assert_eq!(state.semaphore.available_permits(), 1);
+    }
+}
+
 async fn body(response: axum::response::Response) -> Value {
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()

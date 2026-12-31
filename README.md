@@ -34,6 +34,19 @@ curl -s -X POST http://localhost:8080/run \
 |---|---|---|---|
 | `args` | `string[]` | yes | — |
 | `timeout_seconds` | `int` | no | `30` |
+| `work_timeout_seconds` | `int` | no | unset |
+
+`timeout_seconds` retains its 1–300 second execution budget (CLI admission
+queue time is excluded). Optional `work_timeout_seconds` is clamped to 1–60
+seconds and covers runtime-lease acquisition, admission and execution from
+request start. The earlier execution or work deadline wins. Expiry before
+admission starts no process or temporary directory; running work uses the
+normal supervisor cleanup. CLI timeout and pre-admission work expiry return
+HTTP 200 with `exit_code: -1`; running resident work retains its existing
+infrastructure-error mapping.
+Cleanup is separately timed and may add latency; a TCP disconnect alone does
+not prove handler cancellation or process exit. This field is rejected for
+runtime-update requests, whose existing update contract is unchanged.
 
 Argument validation uses the selected runtime's yt-dlp option definitions,
 including aliases, abbreviations, short clusters and attached values. A `--`

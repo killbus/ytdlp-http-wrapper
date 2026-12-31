@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub struct RunRequest {
     pub args: Vec<String>,
     pub timeout_seconds: Option<u64>,
+    /// Optional end-to-end work budget, including admission, clamped to 1..60.
+    pub work_timeout_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
