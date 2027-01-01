@@ -40,6 +40,19 @@ impl Failure {
 
 pub type Reply = Result<RunResponse, Failure>;
 
+pub(crate) struct ExecutionBudget {
+    pub duration: Duration,
+    pub work_deadline: Option<Instant>,
+}
+
+fn interrupted_response() -> RunResponse {
+    RunResponse {
+        exit_code: -1,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
 // Drop is a last resort, not successful cleanup. Preserve files and close admission
 // if a panic/runtime abort interrupts the supervised path.
 struct Resources {
@@ -137,7 +150,7 @@ async fn collect(
 pub(crate) async fn supervise(
     request_id: String,
     args: Vec<String>,
-    duration: Duration,
+    budget: ExecutionBudget,
     queue_ms: u64,
     state: Arc<AppState>,
     permit: OwnedSemaphorePermit,
@@ -152,7 +165,7 @@ pub(crate) async fn supervise(
         finished: false,
         kill_sent: false,
     };
-    let result = run(&request_id, &args, duration, &mut resources, &mut reply).await;
+    let result = run(&request_id, &args, budget, &mut resources, &mut reply).await;
     let result_kind = match &result {
         Ok(response) if response.exit_code == -1 => "interrupted",
         Ok(_) => "completed",
@@ -184,7 +197,7 @@ pub(crate) async fn supervise(
 async fn run(
     request_id: &str,
     args: &[String],
-    duration: Duration,
+    budget: ExecutionBudget,
     resources: &mut Resources,
     reply: &mut oneshot::Sender<Reply>,
 ) -> Reply {
@@ -202,6 +215,13 @@ async fn run(
             "SHUTTING_DOWN",
             "Request cancelled before process start",
         ));
+    }
+    if budget
+        .work_deadline
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        resources.finished = true;
+        return Ok(interrupted_response());
     }
     let temp = match create_owned_temp_dir(resources.state.temp_dir.as_deref(), "ytdlp-request-") {
         Ok(temp) => temp,
@@ -229,6 +249,13 @@ async fn run(
         }
     });
     wrap_contained(&mut command);
+    if budget
+        .work_deadline
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        close_temp(resources)?;
+        return Ok(interrupted_response());
+    }
 
     match command.spawn() {
         Ok(child) => resources.child = Some(child),
@@ -246,6 +273,11 @@ async fn run(
     }
     let acquisition_ms = acquisition_started.elapsed().as_millis() as u64;
     let execution_started = Instant::now();
+    let deadline = budget
+        .work_deadline
+        .map_or(execution_started + budget.duration, |work| {
+            work.min(execution_started + budget.duration)
+        });
     let child = resources
         .child
         .as_mut()
@@ -259,7 +291,7 @@ async fn run(
         biased;
         _ = resources.state.shutdown.cancelled() => (None, "shutdown"),
         _ = reply.closed() => (None, "handler_cancelled"),
-        result = timeout(duration, collect(child.as_mut(), &mut stdout, &mut stderr)) => {
+        result = tokio::time::timeout_at(deadline, collect(child.as_mut(), &mut stdout, &mut stderr)) => {
             match result {
                 Ok(result) => (Some(result), "completed"),
                 Err(_) => (None, "timeout"),

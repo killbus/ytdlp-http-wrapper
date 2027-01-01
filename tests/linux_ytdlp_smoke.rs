@@ -41,6 +41,7 @@ async fn real_onefile_timeout_reclaims_extraction(
                     url,
                 ],
                 timeout_seconds: Some(3),
+                work_timeout_seconds: None,
             },
             state.clone(),
         ));

@@ -6,12 +6,26 @@ use arguments::state as test_state;
 use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
 use std::{fs, io::Write, path::PathBuf, process::Command, sync::Arc, time::Duration};
 use tempfile::TempDir;
-#[cfg(unix)]
 use tokio::time::Instant;
 use tokio::time::{sleep, timeout};
 use ytdlp_http_wrapper::{executor, models::RunRequest, routes::AppState};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+impl Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("log lock poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 fn fixture_temp() -> PathBuf {
     let path = std::env::temp_dir();
@@ -104,6 +118,14 @@ fn fixture_quiet_descendant() -> TestResult {
     descendant(true)
 }
 
+#[test]
+#[ignore = "subprocess fixture"]
+fn fixture_hanging_descendant() -> TestResult {
+    descendant(false)?;
+    std::thread::sleep(Duration::from_secs(60));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture"]
@@ -155,6 +177,7 @@ async fn run(
                     "--nocapture".into(),
                 ],
                 timeout_seconds: Some(seconds),
+                work_timeout_seconds: None,
             },
             state,
         ),
@@ -196,6 +219,202 @@ async fn ready(parent: &TempDir) -> TestResult {
         }
     })
     .await??;
+    Ok(())
+}
+
+async fn descendant_ready(parent: &TempDir) -> TestResult {
+    timeout(Duration::from_secs(8), async {
+        while !parent.path().join("heartbeat").exists()
+            || !request_dirs(parent)?
+                .iter()
+                .any(|dir| dir.join("child-ready").exists())
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+async fn assert_descendant_stopped(parent: &TempDir) -> TestResult {
+    let heartbeat = fs::read(parent.path().join("heartbeat"))?;
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        heartbeat,
+        fs::read(parent.path().join("heartbeat"))?,
+        "descendant survived cleanup"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn handler_drop_reclaims_descendant_temp_and_permit_within_five_seconds() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    let state = state(&parent, 1)?;
+    let active = tokio::spawn(run(state.clone(), "fixture_hanging_descendant", 30));
+    descendant_ready(&parent).await?;
+    let cancelled = Instant::now();
+    active.abort();
+    let _ = active.await;
+    timeout(Duration::from_secs(5), state.wait_for_cleanup()).await?;
+    assert!(cancelled.elapsed() < Duration::from_secs(5));
+    assert!(request_dirs(&parent)?.is_empty());
+    assert_eq!(state.semaphore.available_permits(), 1);
+    assert_descendant_stopped(&parent).await?;
+    eprintln!(
+        "handler_drop_cleanup_ms={}",
+        cancelled.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_deadline_cancels_admission_without_starting_a_process() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    let state = state(&parent, 1)?;
+    let held = state.semaphore.clone().acquire_owned().await?;
+    let started = Instant::now();
+    let response = timeout(
+        Duration::from_secs(3),
+        executor::execute(
+            RunRequest {
+                args: vec![
+                    "--exact".into(),
+                    "fixture_normal".into(),
+                    "--ignored".into(),
+                ],
+                timeout_seconds: Some(30),
+                work_timeout_seconds: Some(1),
+            },
+            state.clone(),
+        ),
+    )
+    .await?
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+    assert_eq!(body["exit_code"], -1);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(request_dirs(&parent)?.is_empty());
+    assert_eq!(state.semaphore.available_permits(), 0);
+    drop(held);
+    assert_eq!(state.semaphore.available_permits(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_cli_timeout_still_excludes_admission_queue() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    let state = state(&parent, 1)?;
+    let held = state.semaphore.clone().acquire_owned().await?;
+    let active = tokio::spawn(run(state.clone(), "fixture_hang", 1));
+    sleep(Duration::from_millis(1200)).await;
+    assert!(
+        !active.is_finished(),
+        "legacy timeout must not expire in the admission queue"
+    );
+    assert!(request_dirs(&parent)?.is_empty());
+    drop(held);
+    let (status, body) = active.await??;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["exit_code"], -1);
+    assert!(request_dirs(&parent)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_deadline_and_execution_timeout_use_the_earlier_running_limit() -> TestResult {
+    for (execution, work) in [(30, 1), (1, 30)] {
+        let parent = tempfile::tempdir()?;
+        let state = state(&parent, 1)?;
+        let started = Instant::now();
+        let response = timeout(
+            Duration::from_secs(6),
+            executor::execute(
+                RunRequest {
+                    args: vec!["--exact".into(), "fixture_hang".into(), "--ignored".into()],
+                    timeout_seconds: Some(execution),
+                    work_timeout_seconds: Some(work),
+                },
+                state.clone(),
+            ),
+        )
+        .await?
+        .into_response();
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+        assert_eq!(body["exit_code"], -1);
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(request_dirs(&parent)?.is_empty());
+        assert_eq!(state.semaphore.available_permits(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_disconnect_is_bounded_by_explicit_work_deadline() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+    let logs = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let parent = tempfile::tempdir()?;
+    let state = state(&parent, 1)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = ytdlp_http_wrapper::routes::app(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut client = tokio::net::TcpStream::connect(addr).await?;
+    client.write_all(b"GET /run?args=--exact&args=fixture_hanging_descendant&args=--ignored&args=--nocapture&timeout_seconds=30&work_timeout_seconds=2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+    descendant_ready(&parent).await?;
+    let disconnected = Instant::now();
+    drop(client);
+    // Closing TCP is deliberately not treated as proof that Axum dropped its
+    // handler. With a two-second work budget, cleanup must settle either way.
+    let cleanup = timeout(Duration::from_secs(7), async {
+        while state.semaphore.available_permits() != 1 || !request_dirs(&parent)?.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    server.abort();
+    let _ = server.await;
+    cleanup??;
+    assert_descendant_stopped(&parent).await?;
+    let bytes = logs.0.lock().map_err(|_| "log lock poisoned")?.clone();
+    let trace = String::from_utf8(bytes)?;
+    let phase = trace
+        .lines()
+        .find(|line| line.contains("yt-dlp execution phases completed"))
+        .ok_or("missing cleanup phase receipt")?;
+    assert!(
+        phase.contains("reason=\"timeout\"") || phase.contains("reason=\"handler_cancelled\""),
+        "unexpected cleanup trigger: {phase}"
+    );
+    let millis: u64 = phase
+        .split("cleanup_ms=")
+        .nth(1)
+        .ok_or("missing cleanup time")?
+        .split_whitespace()
+        .next()
+        .ok_or("empty cleanup time")?
+        .parse()?;
+    assert!(
+        millis <= 5000,
+        "process/temp cleanup exceeded five seconds: {phase}"
+    );
+    eprintln!("TCP cleanup receipt: {phase}");
+    eprintln!(
+        "tcp_disconnect_cleanup_ms={} (trigger is not inferred)",
+        disconnected.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -398,6 +617,7 @@ async fn shutdown_after_admission_before_spawn_returns_unavailable() -> TestResu
         RunRequest {
             args: vec![],
             timeout_seconds: Some(10),
+            work_timeout_seconds: None,
         },
         state.clone(),
     ));

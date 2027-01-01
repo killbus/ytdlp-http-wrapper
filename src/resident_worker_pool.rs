@@ -200,6 +200,14 @@ impl PoolCore {
             "resident worker slot retired"
         );
     }
+
+    fn replacement_ready(&self, slot_index: usize) {
+        let slot = &self.slots[slot_index];
+        slot.has_worker.store(true, Ordering::Release);
+        slot.set_retired_reason(None);
+        self.replacements.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify_waiters();
+    }
 }
 
 /// The bounded pool. Dispatches only touch the `Arc`-shared `PoolCore`, so no
@@ -451,6 +459,25 @@ impl ResidentWorkerPool {
             args,
             ExecutionBudget::Deadline(deadline),
             cancel,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_with_work_deadline(
+        &self,
+        request_id: &str,
+        args: Vec<String>,
+        deadline: Instant,
+        work_deadline: Option<Instant>,
+        cancel: CancellationToken,
+    ) -> Result<RunResponse, ResidentWorkerError> {
+        self.dispatch_inner(
+            request_id,
+            args,
+            ExecutionBudget::Deadline(deadline),
+            cancel,
+            work_deadline,
         )
         .await
     }
@@ -469,6 +496,7 @@ impl ResidentWorkerPool {
             args,
             ExecutionBudget::RelativeTimeout(exec_timeout),
             CancellationToken::new(),
+            None,
         )
         .await
     }
@@ -481,10 +509,12 @@ impl ResidentWorkerPool {
         args: Vec<String>,
         budget: ExecutionBudget,
         cancel: CancellationToken,
+        work_deadline: Option<Instant>,
     ) -> Result<RunResponse, ResidentWorkerError> {
         let request_id = request_id.to_owned();
-        self.supervise(cancel, |pool, cancel| async move {
-            pool.dispatch_owned(&request_id, args, budget, cancel).await
+        self.supervise(cancel, move |pool, cancel| async move {
+            pool.dispatch_owned(&request_id, args, budget, cancel, work_deadline)
+                .await
         })
         .await
     }
@@ -495,6 +525,7 @@ impl ResidentWorkerPool {
         args: Vec<String>,
         budget: ExecutionBudget,
         cancel: CancellationToken,
+        work_deadline: Option<Instant>,
     ) -> Result<RunResponse, ResidentWorkerError> {
         if self.core.shutting_down.load(Ordering::Acquire) {
             return Err(shutting_down());
@@ -502,6 +533,12 @@ impl ResidentWorkerPool {
         let _startup = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(start_cancelled()),
+            _ = async {
+                match work_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(saturated()),
             guard = self.core.startup.read() => guard,
         };
         let queue_deadline = match budget {
@@ -514,7 +551,7 @@ impl ResidentWorkerPool {
         // This owner outlives a dropped caller, so cancellation always reaches
         // explicit settlement before the slot is made available again.
         let (result, worker) = self
-            .run_leased(&mut lease, request_id, args, budget, &cancel)
+            .run_leased(&mut lease, request_id, args, budget, &cancel, work_deadline)
             .await;
         if let Err(error) = &result {
             if matches!(
@@ -620,6 +657,7 @@ impl ResidentWorkerPool {
         args: Vec<String>,
         budget: ExecutionBudget,
         cancel: &CancellationToken,
+        work_deadline: Option<Instant>,
     ) -> (
         Result<RunResponse, ResidentWorkerError>,
         Option<ResidentWorker>,
@@ -627,21 +665,41 @@ impl ResidentWorkerPool {
         let slot_index = lease.slot_index;
         let slot = &lease.core.slots[slot_index];
         let worker_id = slot.config.worker_id.clone();
+        if work_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return (Err(saturated()), None);
+        }
+        let mut replacement_started = false;
 
         // Take the worker, or lazily start a replacement in place (racing
         // `cancel`) before the execution deadline is (re)measured.
         let mut worker = match slot.worker.lock().await.take() {
             Some(worker) => worker,
             None => {
-                let started =
-                    ResidentWorker::start_with_cancellation(slot.config.clone(), cancel.clone())
-                        .await;
+                // The tracked pool owner awaits startup containment with or
+                // without an explicit ordinary-work deadline.
+                let started = ResidentWorker::start_with_work_deadline(
+                    slot.config.clone(),
+                    work_deadline,
+                    cancel.clone(),
+                )
+                .await;
                 match started {
-                    Ok(worker) => {
-                        slot.has_worker.store(true, Ordering::Release);
-                        slot.set_retired_reason(None);
-                        lease.core.replacements.fetch_add(1, Ordering::AcqRel);
-                        lease.core.wake.notify_waiters();
+                    Ok(mut worker) => {
+                        if work_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                            let error = worker.retire_expired_startup().await;
+                            return (
+                                Err(if error.code() == "WORKER_STARTUP_TIMEOUT" {
+                                    saturated()
+                                } else {
+                                    error
+                                }),
+                                None,
+                            );
+                        }
+                        replacement_started = true;
+                        if work_deadline.is_none() {
+                            lease.core.replacement_ready(slot_index);
+                        }
                         worker
                     }
                     // Cancellation only returns after terminating and reaping
@@ -653,6 +711,9 @@ impl ResidentWorkerPool {
                         ) =>
                     {
                         return (Err(error), None)
+                    }
+                    Err(error) if error.code() == "WORKER_STARTUP_TIMEOUT" => {
+                        return (Err(saturated()), None)
                     }
                     // Retention on failure: the slot keeps its reason until a
                     // later replacement succeeds.
@@ -671,19 +732,53 @@ impl ResidentWorkerPool {
         };
         // The slot's worker is now out; a drop before settle records the
         // retirement via the lease's Drop.
-        lease.worker_taken = true;
+        lease.worker_taken = !replacement_started || work_deadline.is_none();
 
         // Measure only after all lease/replacement awaits.
         let exec_timeout = match budget {
             ExecutionBudget::Deadline(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    if replacement_started
+                        && work_deadline.is_some_and(|deadline| deadline <= Instant::now())
+                    {
+                        let error = worker.retire_expired_startup().await;
+                        // The replacement is not reusable even if the tiny gap
+                        // after a successful handshake exhausted this work.
+                        return (
+                            Err(if error.code() == "WORKER_STARTUP_TIMEOUT" {
+                                saturated()
+                            } else {
+                                error
+                            }),
+                            None,
+                        );
+                    }
+                    if replacement_started && work_deadline.is_some() {
+                        lease.core.replacement_ready(slot_index);
+                        lease.worker_taken = true;
+                    }
                     return (Err(saturated()), Some(worker));
                 }
                 Some(remaining)
             }
             ExecutionBudget::RelativeTimeout(timeout) => timeout,
         };
+        if replacement_started && work_deadline.is_some() {
+            if work_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                let error = worker.retire_expired_startup().await;
+                return (
+                    Err(if error.code() == "WORKER_STARTUP_TIMEOUT" {
+                        saturated()
+                    } else {
+                        error
+                    }),
+                    None,
+                );
+            }
+            lease.core.replacement_ready(slot_index);
+            lease.worker_taken = true;
+        }
         let result = worker
             .execute_with_deadline(request_id, args, exec_timeout, cancel.clone())
             .await;
@@ -699,6 +794,11 @@ impl ResidentWorkerPool {
         worker: Option<ResidentWorker>,
     ) {
         lease.settled = true;
+        if !lease.worker_taken && worker.is_none() {
+            // Interrupted/failed replacement startup never published a worker.
+            // Keep the prior Retired/Absent state and retirement counters.
+            return;
+        }
         // Replacement-start failure or cancellation: the slot never had the
         // replacement worker and its retired_reason is RETAINED from the
         // original retirement - no new retirement, no re-count.
